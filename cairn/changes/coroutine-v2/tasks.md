@@ -18,7 +18,7 @@ change: coroutine-v2
 - [x] `ManagesieveClient`/`ManagesieveClientAsync` with `run` and `handle`, `ManagesieveClientStd` on `NetHost`, `read_timeout` 60 s, `AlpnConflict`; `new`, `set_stream`, `ManagesieveStream` and the TLS features removed
 - [x] tests/drip.rs, tests/exchange.rs, tests/mechanisms.rs, the `read` fuzz target and the examples ported; the fuzz package type-checks (no fuzz run: the `fuzz` devShell is still not exposed by the flake)
 - [x] README, CONTRIBUTING, CI step names, CHANGELOG
-- [ ] Fold the delta into cairn/spec (coroutines, commands, authentication, session, client, packaging, testing), write the log, set this change landed: left to the controller
+- [x] Fold the delta into cairn/spec (coroutines, commands, authentication, session, client, packaging, testing), write the log, set this change landed
 - [ ] A `fuzz` run of `read` and `parse` against the new readers
 
 ## Tests of master not kept as they were
