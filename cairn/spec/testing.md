@@ -7,7 +7,7 @@ status: current
 # Testing
 
 ### Requirement: Unit tests per coroutine
-Each command module SHALL carry unit tests feeding the coroutine bytes: a success, a rejection, an EOF, and whatever that command gets wrong on its own. They SHALL pin the exact bytes the command puts on the wire.
+Each command module SHALL carry unit tests running the coroutine on the scripted host of src/coroutine/script.rs: a success, a rejection, an EOF, and whatever that command gets wrong on its own. They SHALL pin the exact bytes the command puts on the wire.
 
 ### Requirement: Wire-level tests
 The lexer and the response parser SHALL carry their own tests, every command resting on them and the cases that matter there never showing up in a command test: a literal resuming a logical line, a response code holding one, a name that cannot be quoted, a malformed marker, a hostile size.
@@ -29,4 +29,5 @@ The repository SHALL carry a cargo-fuzz package, unpublished and detached from t
 
 A `parse` target SHALL assert that arbitrary input always yields a response, an incomplete signal or a typed error, never a panic and never a non-terminating loop, and that a response holds together: the bytes consumed within the buffer, no string longer than them, the same response from the same bytes.
 
-A `read` target SHALL deliver the same bytes in arbitrary splits, followed by EOF, to `ManagesieveResponseRead` and to the authentication exchange. It SHALL assert split invariance, `ManagesieveResponseRead` standing after each read where `ManagesieveResponse::parse` stands on the bytes fed so far, and a cost bound, the bytes a reader allocates staying within a constant per byte fed whatever the number of reads. Neither reader SHALL ask for a read after EOF.
+A `read` target SHALL deliver the same bytes in arbitrary splits, followed by EOF, through a pump to `managesieve_response_read` and to the authentication exchange. It SHALL assert split invariance, `managesieve_response_read` standing after each read where `ManagesieveResponse::parse` stands on the bytes fed so far, down to the bytes left unread, and a cost bound, the bytes a resume of a reader allocates staying within a constant per byte fed whatever the number of reads. Neither reader SHALL ask for a read after EOF.
+

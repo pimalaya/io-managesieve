@@ -19,37 +19,49 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_managesieve::{
-//!     coroutine::{ManagesieveCoroutine, ManagesieveCoroutineState, ManagesieveYield},
-//!     rfc5804::havespace::ManagesieveHaveSpace,
+//!     coroutine::{Managesieve, ManagesieveOutput, ManagesieveYield},
+//!     rfc5804::havespace::managesieve_have_space,
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, authenticated)
 //! let mut stream = TcpStream::connect("localhost:4190").unwrap();
 //!
-//! let mut buf = [0u8; 4096];
+//! let io = Io::<Managesieve>::new();
+//! let space = managesieve_have_space(io, Handle(0), "vacation", 1024);
+//! let coroutine = pin!(space);
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Managesieve, _, _>::new(coroutine, buffer);
 //!
-//! let mut coroutine = ManagesieveHaveSpace::new("myscript", 435);
-//! let mut arg = None;
-//!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ManagesieveCoroutineState::Complete(Ok(())) => break,
-//!         ManagesieveCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let () = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ManagesieveYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ManagesieveOutput::Write(Ok(())));
+//!             }
+//!             ManagesieveYield::Read((handle, _)) => {
+//!                 let spare = answer.spare(handle).unwrap();
+//!                 let n = stream.read(spare).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("a command only reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output.unwrap(),
 //!     }
-//! }
+//! };
 //! ```
-
-use core::fmt;
 
 use alloc::{
     format,
@@ -57,11 +69,12 @@ use alloc::{
     vec::Vec,
 };
 
+use io_free::{io::Io, net::Handle};
 use log::debug;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*, managesieve_try, rfc5804::response::ManagesieveCompletion, send::*, utils::string,
+    coroutine::ManagesieveIo, rfc5804::response::ManagesieveCompletion, send::*, utils::string,
 };
 
 /// The HAVESPACE command ([RFC 5804 section 2.5]).
@@ -86,7 +99,7 @@ impl From<ManagesieveHaveSpaceCommand> for Vec<u8> {
 }
 
 /// Failure causes during the ManageSieve HAVESPACE exchange.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum ManagesieveHaveSpaceError {
     /// The script would not fit, or the server refused the question.
     #[error("ManageSieve HAVESPACE failed: {0}")]
@@ -96,92 +109,61 @@ pub enum ManagesieveHaveSpaceError {
     Send(#[from] ManagesieveCommandSendError),
 }
 
-/// I/O-free ManageSieve HAVESPACE coroutine.
-pub struct ManagesieveHaveSpace {
-    state: State,
-}
+/// Sends `HAVESPACE`, asking whether a script of `size` octets would fit
+/// under `name`, and reads its OK.
+pub async fn managesieve_have_space<V: ManagesieveIo>(
+    io: Io<V>,
+    handle: Handle,
+    name: &str,
+    size: u32,
+) -> Result<(), ManagesieveHaveSpaceError> {
+    let cmd = ManagesieveHaveSpaceCommand {
+        name: name.to_string(),
+        size,
+    };
 
-impl ManagesieveHaveSpace {
-    /// Builds a HAVESPACE coroutine asking whether `size` octets fit
-    /// under `name`.
-    pub fn new(name: impl AsRef<str>, size: u32) -> Self {
-        let cmd = ManagesieveHaveSpaceCommand {
-            name: name.as_ref().to_string(),
-            size,
-        };
+    debug!("send havespace");
+    let response = managesieve_send(io, handle, cmd).await?;
+    response
+        .into_result()
+        .map_err(ManagesieveHaveSpaceError::Rejected)?;
 
-        Self {
-            state: State::Send(ManagesieveCommandSend::new(cmd)),
-        }
-    }
-}
-
-impl ManagesieveCoroutine for ManagesieveHaveSpace {
-    type Yield = ManagesieveYield;
-    type Return = Result<(), ManagesieveHaveSpaceError>;
-
-    fn resume(
-        &mut self,
-        arg: Option<&[u8]>,
-    ) -> ManagesieveCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = managesieve_try!(send, arg);
-
-                match out.response.into_result() {
-                    Ok(_) => {
-                        debug!("space available");
-                        ManagesieveCoroutineState::Complete(Ok(()))
-                    }
-                    Err(completion) => {
-                        let err = ManagesieveHaveSpaceError::Rejected(completion);
-                        ManagesieveCoroutineState::Complete(Err(err))
-                    }
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(ManagesieveCommandSend<ManagesieveHaveSpaceCommand>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send havespace"),
-        }
-    }
+    debug!("space available");
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
+    use io_free::io::Io;
 
-    use crate::rfc5804::{
-        havespace::*,
-        response::{ManagesieveQuota, ManagesieveResponseCode},
+    use crate::{
+        coroutine::{
+            Managesieve,
+            script::{HANDLE, Step::*, script},
+        },
+        rfc5804::{
+            havespace::*,
+            response::{ManagesieveQuota, ManagesieveResponseCode},
+        },
     };
+
+    const IO: Io<Managesieve> = Io::new();
 
     #[test]
     fn success_returns_ok() {
-        let mut space = ManagesieveHaveSpace::new("foobar", 435);
-
-        let bytes = expect_wants_write(&mut space, None);
-        assert_eq!(bytes, b"HAVESPACE \"foobar\" 435\r\n");
-
-        expect_wants_read(&mut space);
-        expect_complete_ok(&mut space, b"OK\r\n");
+        let steps = [Write(b"HAVESPACE \"foobar\" 435\r\n"), Read(b"OK\r\n")];
+        script(managesieve_have_space(IO, HANDLE, "foobar", 435), &steps).unwrap();
     }
 
     #[test]
     fn a_quota_returns_rejected_error_naming_the_limit() {
-        let mut space = ManagesieveHaveSpace::new("myscript", 999999);
-        expect_wants_write(&mut space, None);
-        expect_wants_read(&mut space);
+        let steps = [
+            Write(b"HAVESPACE \"myscript\" 999999\r\n"),
+            Read(b"NO (QUOTA/MAXSIZE) \"Quota exceeded\"\r\n"),
+        ];
+        let space = managesieve_have_space(IO, HANDLE, "myscript", 999999);
+        let err = script(space, &steps).unwrap_err();
 
-        let err = expect_complete_err(&mut space, b"NO (QUOTA/MAXSIZE) \"Quota exceeded\"\r\n");
         let ManagesieveHaveSpaceError::Rejected(completion) = err else {
             panic!("expected Rejected, got {err:?}");
         };
@@ -196,45 +178,12 @@ mod tests {
 
     #[test]
     fn eof_returns_eof_error() {
-        let mut space = ManagesieveHaveSpace::new("foobar", 1);
-        expect_wants_write(&mut space, None);
-        expect_wants_read(&mut space);
+        let steps = [Write(b"HAVESPACE \"foobar\" 1\r\n"), Read(b"")];
+        let err = script(managesieve_have_space(IO, HANDLE, "foobar", 1), &steps).unwrap_err();
 
-        let err = expect_complete_err(&mut space, b"");
         assert!(matches!(
             err,
             ManagesieveHaveSpaceError::Send(ManagesieveCommandSendError::Eof)
         ));
-    }
-
-    fn expect_wants_write(cor: &mut ManagesieveHaveSpace, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ManagesieveHaveSpace) {
-        match cor.resume(None) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut ManagesieveHaveSpace, reply: &[u8]) {
-        match cor.resume(Some(reply)) {
-            ManagesieveCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ManagesieveHaveSpace,
-        reply: &[u8],
-    ) -> ManagesieveHaveSpaceError {
-        match cor.resume(Some(reply)) {
-            ManagesieveCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
     }
 }

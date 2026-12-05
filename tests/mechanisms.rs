@@ -9,9 +9,17 @@
 
 #![cfg(feature = "client")]
 
+use std::pin::pin;
+
+use io_free::{
+    buffer::ReadBuffer,
+    io::Io,
+    net::Handle,
+    pump::{Pump, PumpState},
+};
 use io_managesieve::{
-    coroutine::{ManagesieveCoroutine, ManagesieveCoroutineState, ManagesieveYield},
-    rfc5804::authenticate::{ManagesieveAuthenticate, ManagesieveAuthenticateOptions},
+    coroutine::{Managesieve, ManagesieveYield},
+    rfc5804::authenticate::{ManagesieveAuthenticateOptions, managesieve_authenticate},
 };
 use io_sasl::{
     login::SaslLoginCreds, mechanism::Sasl, rfc4422::external::SaslExternalCreds,
@@ -45,14 +53,7 @@ fn every_mechanism_goes_out_under_the_name_it_is_registered_with() {
             ..Default::default()
         };
 
-        let mut auth = ManagesieveAuthenticate::new(sasl, opts);
-
-        let bytes = match auth.resume(None) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite for {expected}, got {state:?}"),
-        };
-
-        let line = String::from_utf8(bytes).expect("utf8 command");
+        let line = String::from_utf8(command(sasl, opts)).expect("utf8 command");
 
         assert!(
             line.starts_with(&format!("AUTHENTICATE \"{expected}\"")),
@@ -61,25 +62,39 @@ fn every_mechanism_goes_out_under_the_name_it_is_registered_with() {
     }
 }
 
+/// LOGIN prompts for the username, so RFC 5804 section 2.1 forbids an
+/// initial response even though io-sasl computes that username without
+/// a challenge. CRAM-MD5 is server-first outright.
 #[test]
 fn a_server_first_mechanism_sends_no_initial_response() {
-    // NOTE: LOGIN prompts for the username, so RFC 5804 section 2.1
-    // forbids an initial response even though io-sasl computes that
-    // username without a challenge. CRAM-MD5 is server-first outright.
     let opts = ManagesieveAuthenticateOptions {
         initial_response: true,
         ..Default::default()
     };
 
     for (sasl, expected) in server_first() {
-        let mut auth = ManagesieveAuthenticate::new(sasl, opts.clone());
-
-        let bytes = match auth.resume(None) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        };
+        let bytes = command(sasl, opts.clone());
 
         assert_eq!(String::from_utf8(bytes).unwrap(), expected);
+    }
+}
+
+/// The AUTHENTICATE command the exchange of `sasl` writes first.
+fn command(sasl: Sasl, opts: ManagesieveAuthenticateOptions) -> Vec<u8> {
+    let io = Io::<Managesieve>::new();
+    let auth = pin!(managesieve_authenticate(io, Handle(0), sasl, opts));
+    let mut pump = Pump::<Managesieve, _, _>::new(auth, ReadBuffer::new(4096, 4096));
+
+    match pump.resume() {
+        PumpState::Yielded {
+            request: ManagesieveYield::Write((_, bytes)),
+            answer,
+        } => {
+            drop(answer);
+            bytes
+        }
+        PumpState::Yielded { .. } => panic!("expected a write"),
+        PumpState::Complete(output) => panic!("expected a write, got {output:?}"),
     }
 }
 

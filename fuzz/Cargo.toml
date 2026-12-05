@@ -9,6 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 arbitrary = { version = "1", features = ["derive"] }
+io-free = { version = "0.1", default-features = false }
 io-managesieve = { path = "..", default-features = false, features = ["client"] }
 io-sasl = { version = "0.3", default-features = false }
 libfuzzer-sys = "0.4"
@@ -29,3 +30,6 @@ bench = false
 
 # Detach from the parent package so `cargo fuzz` builds this crate standalone.
 [workspace]
+
+[patch.crates-io]
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "coroutine-v2" }

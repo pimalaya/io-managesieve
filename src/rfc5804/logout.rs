@@ -14,44 +14,56 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_managesieve::{
-//!     coroutine::{ManagesieveCoroutine, ManagesieveCoroutineState, ManagesieveYield},
-//!     rfc5804::logout::ManagesieveLogout,
+//!     coroutine::{Managesieve, ManagesieveOutput, ManagesieveYield},
+//!     rfc5804::logout::managesieve_logout,
 //! };
 //!
-//! // Ready stream needed (TCP-connected, greeting read)
 //! let mut stream = TcpStream::connect("localhost:4190").unwrap();
 //!
-//! let mut buf = [0u8; 4096];
+//! let io = Io::<Managesieve>::new();
+//! let coroutine = pin!(managesieve_logout(io, Handle(0)));
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Managesieve, _, _>::new(coroutine, buffer);
 //!
-//! let mut coroutine = ManagesieveLogout::new();
-//! let mut arg = None;
-//!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ManagesieveCoroutineState::Complete(Ok(())) => break,
-//!         ManagesieveCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let () = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ManagesieveYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ManagesieveOutput::Write(Ok(())));
+//!             }
+//!             ManagesieveYield::Read((handle, _)) => {
+//!                 let spare = answer.spare(handle).unwrap();
+//!                 let n = stream.read(spare).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("a command only reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output.unwrap(),
 //!     }
-//! }
+//! };
 //! ```
-
-use core::fmt;
 
 use alloc::vec::Vec;
 
+use io_free::{io::Io, net::Handle};
 use log::debug;
 use thiserror::Error;
 
-use crate::{coroutine::*, managesieve_try, rfc5804::response::ManagesieveCompletion, send::*};
+use crate::{coroutine::ManagesieveIo, rfc5804::response::ManagesieveCompletion, send::*};
 
 /// The LOGOUT command ([RFC 5804 section 2.3]).
 ///
@@ -66,7 +78,7 @@ impl From<ManagesieveLogoutCommand> for Vec<u8> {
 }
 
 /// Failure causes during the ManageSieve LOGOUT exchange.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum ManagesieveLogoutError {
     /// The server answered something other than OK, which the
     /// specification says it must not.
@@ -77,90 +89,48 @@ pub enum ManagesieveLogoutError {
     Send(#[from] ManagesieveCommandSendError),
 }
 
-/// I/O-free ManageSieve LOGOUT coroutine.
-pub struct ManagesieveLogout {
-    state: State,
-}
+/// Sends `LOGOUT` and reads its OK.
+pub async fn managesieve_logout<V: ManagesieveIo>(
+    io: Io<V>,
+    handle: Handle,
+) -> Result<(), ManagesieveLogoutError> {
+    debug!("send logout");
+    let response = managesieve_send(io, handle, ManagesieveLogoutCommand).await?;
+    response
+        .into_result()
+        .map_err(ManagesieveLogoutError::Rejected)?;
 
-impl ManagesieveLogout {
-    /// Creates the coroutine.
-    pub fn new() -> Self {
-        let send = ManagesieveCommandSend::new(ManagesieveLogoutCommand);
-        Self {
-            state: State::Send(send),
-        }
-    }
-}
-
-impl Default for ManagesieveLogout {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ManagesieveCoroutine for ManagesieveLogout {
-    type Yield = ManagesieveYield;
-    type Return = Result<(), ManagesieveLogoutError>;
-
-    fn resume(
-        &mut self,
-        arg: Option<&[u8]>,
-    ) -> ManagesieveCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = managesieve_try!(send, arg);
-
-                match out.response.into_result() {
-                    Ok(_) => {
-                        debug!("session closed");
-                        ManagesieveCoroutineState::Complete(Ok(()))
-                    }
-                    Err(completion) => {
-                        let err = ManagesieveLogoutError::Rejected(completion);
-                        ManagesieveCoroutineState::Complete(Err(err))
-                    }
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(ManagesieveCommandSend<ManagesieveLogoutCommand>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send logout"),
-        }
-    }
+    debug!("session closed");
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::ToString, vec::Vec};
+    use alloc::string::ToString;
 
-    use crate::rfc5804::logout::*;
+    use io_free::io::Io;
+
+    use crate::{
+        coroutine::{
+            Managesieve,
+            script::{HANDLE, Step::*, script},
+        },
+        rfc5804::logout::*,
+    };
+
+    const IO: Io<Managesieve> = Io::new();
 
     #[test]
     fn success_returns_ok() {
-        let mut logout = ManagesieveLogout::new();
-
-        let bytes = expect_wants_write(&mut logout, None);
-        assert_eq!(bytes, b"LOGOUT\r\n");
-
-        expect_wants_read(&mut logout);
-        expect_complete_ok(&mut logout, b"OK\r\n");
+        let steps = [Write(b"LOGOUT\r\n"), Read(b"OK\r\n")];
+        script(managesieve_logout(IO, HANDLE), &steps).unwrap();
     }
 
     #[test]
     fn rejected_returns_rejected_error() {
-        let mut logout = ManagesieveLogout::new();
-        expect_wants_write(&mut logout, None);
-        expect_wants_read(&mut logout);
+        let steps = [Write(b"LOGOUT\r\n"), Read(b"NO \"what\"\r\n")];
+        let err = script(managesieve_logout(IO, HANDLE), &steps).unwrap_err();
 
-        let err = expect_complete_err(&mut logout, b"NO \"what\"\r\n");
         let ManagesieveLogoutError::Rejected(completion) = err else {
             panic!("expected Rejected, got {err:?}");
         };
@@ -170,42 +140,12 @@ mod tests {
 
     #[test]
     fn eof_returns_eof_error() {
-        let mut logout = ManagesieveLogout::new();
-        expect_wants_write(&mut logout, None);
-        expect_wants_read(&mut logout);
+        let steps = [Write(b"LOGOUT\r\n"), Read(b"")];
+        let err = script(managesieve_logout(IO, HANDLE), &steps).unwrap_err();
 
-        let err = expect_complete_err(&mut logout, b"");
         assert!(matches!(
             err,
             ManagesieveLogoutError::Send(ManagesieveCommandSendError::Eof)
         ));
-    }
-
-    fn expect_wants_write(cor: &mut ManagesieveLogout, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ManagesieveLogout) {
-        match cor.resume(None) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut ManagesieveLogout, reply: &[u8]) {
-        match cor.resume(Some(reply)) {
-            ManagesieveCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(cor: &mut ManagesieveLogout, reply: &[u8]) -> ManagesieveLogoutError {
-        match cor.resume(Some(reply)) {
-            ManagesieveCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
     }
 }

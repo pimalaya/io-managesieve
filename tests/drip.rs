@@ -6,25 +6,40 @@
 //! count the bytes the coroutines allocate instead: a reader starting
 //! over at each read builds its tokens and copies its literals again,
 //! and the count shows it.
+//!
+//! The host here answers each read with the next canned piece, out of a
+//! read buffer allocated before the count starts.
 
 #![cfg(feature = "client")]
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    future::Future,
+    pin::pin,
 };
 
+use io_free::{
+    buffer::ReadBuffer,
+    io::Io,
+    net::Handle,
+    pump::{Pump, PumpState},
+};
 use io_managesieve::{
-    coroutine::{ManagesieveCoroutine, ManagesieveCoroutineState, ManagesieveYield},
+    coroutine::{Managesieve, ManagesieveOutput, ManagesieveYield},
     rfc5804::{
         authenticate::{
-            ManagesieveAuthenticate, ManagesieveAuthenticateError, ManagesieveAuthenticateOptions,
+            ManagesieveAuthenticateError, ManagesieveAuthenticateOptions, managesieve_authenticate,
         },
-        listscripts::ManagesieveScriptList,
+        listscripts::managesieve_script_list,
     },
-    send::{ManagesieveCommandSendError, ManagesieveResponseRead},
+    send::{ManagesieveCommandSendError, managesieve_response_read},
 };
 use io_sasl::rfc4616::plain::SaslPlainCreds;
+
+const IO: Io<Managesieve> = Io::new();
+
+const HANDLE: Handle = Handle(0);
 
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
@@ -81,25 +96,9 @@ fn a_dripped_response_copies_a_literal_once() {
     let mut reads = vec![&wire[..head]];
     reads.extend(wire[head..].chunks(1));
 
-    let mut read = ManagesieveResponseRead::new();
-    let mut reads = reads.into_iter();
-    let mut arg = None;
+    let (response, allocated) = drip(managesieve_response_read(IO, HANDLE), &reads);
 
-    let before = ALLOCATED.get();
-
-    let out = loop {
-        match read.resume(arg.take()) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {
-                arg = Some(reads.next().unwrap());
-            }
-            ManagesieveCoroutineState::Complete(Ok(out)) => break out,
-            state => panic!("expected WantsRead or Complete(Ok), got {state:?}"),
-        }
-    };
-
-    let allocated = ALLOCATED.get() - before;
-
-    assert_eq!(out.response.data[0].string(0).unwrap(), script);
+    assert_eq!(response.unwrap().data[0].string(0).unwrap(), script);
     assert!(
         allocated < 8 * wire.len(),
         "{} bytes on the wire allocated {allocated}",
@@ -120,38 +119,19 @@ fn a_dripped_challenge_copies_a_literal_once() {
         passwd: String::from("secret").into(),
     };
 
-    let mut auth = ManagesieveAuthenticate::new(creds, ManagesieveAuthenticateOptions::default());
+    let opts = ManagesieveAuthenticateOptions::default();
+    let auth = managesieve_authenticate(IO, HANDLE, creds, opts);
+
+    let mut reads = vec![head.as_slice()];
+    reads.extend([b" ".as_slice(); 256]);
+
+    let (output, allocated) = drip(auth, &reads);
 
     assert!(matches!(
-        auth.resume(None),
-        ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(_))
-    ));
-    assert!(matches!(
-        auth.resume(None),
-        ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead)
-    ));
-
-    let before = ALLOCATED.get();
-
-    assert!(matches!(
-        auth.resume(Some(&head)),
-        ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead)
-    ));
-
-    for _ in 0..256 {
-        assert!(matches!(
-            auth.resume(Some(b" ")),
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead)
-        ));
-    }
-
-    let allocated = ALLOCATED.get() - before;
-
-    assert!(matches!(
-        auth.resume(Some(b"")),
-        ManagesieveCoroutineState::Complete(Err(ManagesieveAuthenticateError::Send(
+        output,
+        Err(ManagesieveAuthenticateError::Send(
             ManagesieveCommandSendError::Eof
-        )))
+        ))
     ));
     assert!(
         allocated < 8 * head.len(),
@@ -170,25 +150,43 @@ fn listscripts_cost(scripts: usize) -> usize {
 
     wire.extend_from_slice(b"OK\r\n");
 
-    let mut list = ManagesieveScriptList::new();
-    let mut reads = wire.chunks(1);
-    let mut arg = None;
+    let reads: Vec<&[u8]> = wire.chunks(1).collect();
+    let (found, allocated) = drip(managesieve_script_list(IO, HANDLE), &reads);
+
+    assert_eq!(found.unwrap().len(), scripts);
+    allocated
+}
+
+/// Runs `coroutine`, answering its writes with success and its reads
+/// with `reads` in turn, then with the end of the stream, and returns
+/// its output with the bytes it allocated.
+fn drip<F: Future>(coroutine: F, reads: &[&[u8]]) -> (F::Output, usize) {
+    let coroutine = pin!(coroutine);
+    let mut buffer = ReadBuffer::new(128 * 1024, 128 * 1024);
+    let mut reads = reads.iter();
 
     let before = ALLOCATED.get();
+    let mut pump = Pump::<Managesieve, _, _>::new(coroutine, &mut buffer);
 
-    let found = loop {
-        match list.resume(arg.take()) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(_)) => {}
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {
-                arg = Some(reads.next().unwrap());
-            }
-            ManagesieveCoroutineState::Complete(Ok(found)) => break found,
-            ManagesieveCoroutineState::Complete(Err(err)) => panic!("{err}"),
+    let output = loop {
+        match pump.resume() {
+            PumpState::Yielded {
+                request,
+                mut answer,
+            } => match request {
+                ManagesieveYield::Write(_) => answer.reply(ManagesieveOutput::Write(Ok(()))),
+                ManagesieveYield::Read((handle, _)) => {
+                    let bytes = reads.next().copied().unwrap_or_default();
+                    let spare = answer.spare(handle).expect("read buffer full");
+                    spare[..bytes.len()].copy_from_slice(bytes);
+                    answer.filled(handle, bytes.len());
+                }
+                _ => unreachable!("the readers only read and write"),
+            },
+            PumpState::Complete(output) => break output,
         }
     };
 
-    let allocated = ALLOCATED.get() - before;
-
-    assert_eq!(found.len(), scripts);
-    allocated
+    drop(pump);
+    (output, ALLOCATED.get() - before)
 }

@@ -1,30 +1,32 @@
-//! The light client: one method per coroutine over a stream the caller
-//! opened itself.
+//! The light client: a session opened without TLS nor authentication,
+//! then one method per command.
 //!
-//! Nothing here negotiates TLS, so the connection is cleartext and the
-//! session is told so: PLAIN would be refused, which is the point of
-//! [`std_client_full`](std_client_full), the example that connects.
+//! Nothing here negotiates TLS, so the connection is cleartext: PLAIN
+//! would be refused, which is the point of
+//! [`std_client_full`](std_client_full), the example that secures and
+//! authenticates.
+//!
+//! Run with: `URL=sieve://localhost:4190 cargo run --example std_client_light`
 
-use std::{env, net::TcpStream};
+use std::{env, error::Error};
 
-use io_managesieve::client::{ManagesieveClient, ManagesieveClientStd};
+use io_managesieve::client::{
+    ManagesieveClient, ManagesieveClientStd, ManagesieveClientStdConnectOptions,
+};
+use url::Url;
 
-fn main() {
+fn main() -> Result<(), Box<dyn Error>> {
     env_logger::init();
 
-    let host = env::var("HOST").expect("HOST should be defined");
-    let port: u16 = env::var("PORT")
-        .expect("PORT should be defined")
-        .parse()
-        .expect("PORT should be a number");
+    let url = Url::parse(&env::var("URL")?)?;
+    let opts = ManagesieveClientStdConnectOptions::default();
+    let (mut client, capabilities) = ManagesieveClientStd::connect(&url, opts)?;
 
-    let stream = TcpStream::connect((host.as_str(), port)).expect("should connect");
-    let mut client = ManagesieveClientStd::new(stream);
-
-    let capabilities = client.greeting().expect("should greet");
     println!("implementation: {:?}", capabilities.implementation());
     println!("sieve extensions: {:?}", capabilities.sieve());
     println!("sasl mechanisms: {:?}", capabilities.sasl());
 
-    client.logout().expect("should log out");
+    client.logout()?;
+
+    Ok(())
 }

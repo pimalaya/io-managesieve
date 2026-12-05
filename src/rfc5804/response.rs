@@ -24,8 +24,6 @@ use alloc::{string::String, vec::Vec};
 
 use thiserror::Error;
 
-#[cfg(feature = "client")]
-use crate::utils::LineScan;
 use crate::utils::{Token, scan_line};
 
 /// The largest literal this crate reads before giving up.
@@ -318,10 +316,11 @@ impl ManagesieveLine {
     }
 
     /// Reads the line its tokens spell.
-    fn from_tokens(tokens: Vec<Token>) -> Result<Self, ManagesieveResponseParseError> {
-        // NOTE: every data line the grammar defines opens on a string,
-        // and every completion line opens on one of three atoms, so the
-        // first token alone tells the two apart.
+    ///
+    /// Every data line the grammar defines opens on a string, and every
+    /// completion line opens on one of three atoms, so the first token
+    /// alone tells the two apart.
+    pub(crate) fn from_tokens(tokens: Vec<Token>) -> Result<Self, ManagesieveResponseParseError> {
         let line = match tokens.first() {
             Some(Token::String(_)) => Self::Data(parse_data(tokens)?),
             _ => Self::Completion(parse_completion(&tokens)?),
@@ -399,46 +398,6 @@ impl fmt::Display for ManagesieveResponse {
     }
 }
 
-/// The bytes a stream returned, read one logical line at a time.
-///
-/// Each byte is searched, lexed and copied once, however the reads
-/// split a line.
-#[cfg(feature = "client")]
-#[derive(Debug, Default)]
-pub(crate) struct LineBuffer {
-    bytes: Vec<u8>,
-    /// Where the line being read starts.
-    start: usize,
-    scan: LineScan,
-}
-
-#[cfg(feature = "client")]
-impl LineBuffer {
-    /// Appends what a read returned, dropping the lines already taken.
-    pub(crate) fn push(&mut self, data: &[u8]) {
-        self.bytes.drain(..self.start);
-        self.start = 0;
-        self.bytes.extend_from_slice(data);
-    }
-
-    /// Takes the next logical line, [`None`] while it is incomplete.
-    pub(crate) fn take_line(
-        &mut self,
-    ) -> Result<Option<ManagesieveLine>, ManagesieveResponseParseError> {
-        let Some((tokens, consumed)) = self.scan.scan(&self.bytes[self.start..])? else {
-            return Ok(None);
-        };
-
-        self.start += consumed;
-        ManagesieveLine::from_tokens(tokens).map(Some)
-    }
-
-    /// The bytes no line took yet.
-    pub(crate) fn pending(&self) -> &[u8] {
-        &self.bytes[self.start..]
-    }
-}
-
 /// Turns the tokens of a data line into their public shape.
 fn parse_data(tokens: Vec<Token>) -> Result<ManagesieveDataLine, ManagesieveResponseParseError> {
     let tokens = tokens
@@ -496,6 +455,9 @@ fn parse_completion(
 }
 
 /// Reads the tokens sitting between the parentheses of a response code.
+///
+/// The code name is a slash-separated hierarchy, and a client reading a
+/// detail it does not know reads it as the level above.
 fn parse_code(tokens: &[Token]) -> Result<ManagesieveResponseCode, ManagesieveResponseParseError> {
     let Some(Token::Atom(name)) = tokens.first() else {
         return Err(ManagesieveResponseParseError::EmptyResponseCode);
@@ -506,8 +468,6 @@ fn parse_code(tokens: &[Token]) -> Result<ManagesieveResponseCode, ManagesieveRe
         _ => Vec::new(),
     };
 
-    // NOTE: the code name is a slash-separated hierarchy, and a client
-    // reading a detail it does not know reads it as the level above.
     let (head, detail) = match name.iter().position(|byte| *byte == b'/') {
         Some(slash) => (&name[..slash], Some(&name[slash + 1..])),
         None => (&name[..], None),

@@ -1,35 +1,51 @@
 #![no_main]
 
 //! Coverage-guided fuzz target for the two readers of a response:
-//! `ManagesieveResponseRead`, which every command ends on, and the
-//! line-at-a-time reader of `ManagesieveAuthenticate`. The same bytes
+//! `managesieve_response_read`, which every command ends on, and the
+//! line-at-a-time reader of `managesieve_authenticate`. The same bytes
 //! are split into arbitrary reads and followed by EOF, under three
 //! oracles.
 //!
 //! Neither reader panics, nor asks for a read once EOF was reported.
 //!
-//! The splits change nothing: after each read, `ManagesieveResponseRead`
+//! The splits change nothing: after each read, `managesieve_response_read`
 //! stands where `ManagesieveResponse::parse` stands on the bytes fed so
-//! far, waiting, failing or complete alike, down to the trailing bytes.
+//! far, waiting, failing or complete alike, down to the bytes left
+//! unread in the host's buffer.
 //!
 //! The splits cost nothing: what a reader allocates is bounded by the
 //! bytes it was fed, however many reads carried them. A reader starting
 //! over at each read builds its tokens again each time, and its count
-//! leaves that bound.
+//! leaves that bound. The host's buffer is not counted: only what a
+//! resume of the coroutine allocates is.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    pin::pin,
 };
 
 use arbitrary::Arbitrary;
+use io_free::{
+    buffer::{HostBuffers, ReadBuffer},
+    io::Io,
+    net::Handle,
+    pump::{Pump, PumpState},
+};
 use io_managesieve::{
-    coroutine::*,
-    rfc5804::{authenticate::*, response::*},
-    send::*,
+    coroutine::{Managesieve, ManagesieveOutput, ManagesieveYield},
+    rfc5804::{
+        authenticate::{ManagesieveAuthenticateOptions, managesieve_authenticate},
+        response::ManagesieveResponse,
+    },
+    send::{MAX_RESPONSE, ManagesieveCommandSendError, managesieve_response_read},
 };
 use io_sasl::rfc4616::plain::SaslPlainCreds;
 use libfuzzer_sys::fuzz_target;
+
+const IO: Io<Managesieve> = Io::new();
+
+const HANDLE: Handle = Handle(0);
 
 /// The bytes a reader may allocate whatever it is fed.
 const MAX_ALLOCATED: usize = 4096;
@@ -99,16 +115,17 @@ fuzz_target!(|input: Input| {
 });
 
 fn check_response_read(reads: &[&[u8]]) {
-    let mut read = ManagesieveResponseRead::new();
+    let coroutine = pin!(managesieve_response_read(IO, HANDLE));
+    let mut buffer = ReadBuffer::new(4096, 2 * MAX_RESPONSE);
+    let mut pump = Pump::<Managesieve, _, _>::new(coroutine, &mut buffer);
     let mut reads = reads.iter();
     let mut fed = Vec::new();
     let mut allocated = 0;
     let mut eof = false;
-    let mut arg: Option<&[u8]> = None;
 
-    loop {
+    let output = loop {
         let before = ALLOCATED.get();
-        let state = read.resume(arg.take());
+        let state = pump.resume();
         allocated += ALLOCATED.get() - before;
 
         assert!(
@@ -117,48 +134,45 @@ fn check_response_read(reads: &[&[u8]]) {
             fed.len()
         );
 
-        let whole = ManagesieveResponse::parse(&fed);
-
         match state {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(_)) => {
-                panic!("a reader writes");
-            }
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {
+            PumpState::Yielded {
+                request: ManagesieveYield::Read((handle, _)),
+                mut answer,
+            } => {
                 assert!(!eof, "asks for a read after EOF");
-                assert_eq!(whole, Ok(None));
+                assert_eq!(ManagesieveResponse::parse(&fed), Ok(None));
 
-                match reads.next() {
-                    Some(read) => {
-                        fed.extend_from_slice(read);
-                        arg = Some(read);
-                    }
-                    None => {
-                        eof = true;
-                        arg = Some(b"");
-                    }
-                }
-            }
-            ManagesieveCoroutineState::Complete(Ok(out)) => {
-                let Ok(Some((response, consumed))) = whole else {
-                    panic!("complete where the whole is {whole:?}");
-                };
+                let read = reads.next().copied().unwrap_or_default();
+                eof = read.is_empty();
+                fed.extend_from_slice(read);
 
-                assert_eq!(out.response, response);
-                assert_eq!(out.trailing, fed[consumed..]);
-                return;
+                let spare = answer.spare(handle).expect("buffer room");
+                spare[..read.len()].copy_from_slice(read);
+                answer.filled(handle, read.len());
             }
-            ManagesieveCoroutineState::Complete(Err(err)) => {
-                match err {
-                    ManagesieveCommandSendError::Eof => assert_eq!(whole, Ok(None)),
-                    ManagesieveCommandSendError::ParseResponse(err) => assert_eq!(whole, Err(err)),
-                    ManagesieveCommandSendError::ResponseTooLarge => {
-                        assert!(fed.len() > MAX_RESPONSE);
-                    }
-                }
-
-                return;
-            }
+            PumpState::Yielded { .. } => panic!("a reader asks nothing but reads"),
+            PumpState::Complete(output) => break output,
         }
+    };
+
+    drop(pump);
+    let whole = ManagesieveResponse::parse(&fed);
+
+    match output {
+        Ok(response) => {
+            let Ok(Some((expected, consumed))) = whole else {
+                panic!("complete where the whole is {whole:?}");
+            };
+
+            assert_eq!(response, expected);
+            assert_eq!(buffer.view(HANDLE).data(), &fed[consumed..]);
+        }
+        Err(ManagesieveCommandSendError::Eof) => assert_eq!(whole, Ok(None)),
+        Err(ManagesieveCommandSendError::ParseResponse(err)) => assert_eq!(whole, Err(err)),
+        Err(ManagesieveCommandSendError::ResponseTooLarge) => {
+            assert!(fed.len() >= MAX_RESPONSE);
+        }
+        Err(ManagesieveCommandSendError::Net(err)) => panic!("the host failed nothing: {err}"),
     }
 }
 
@@ -169,16 +183,18 @@ fn check_authenticate(reads: &[&[u8]]) {
         passwd: String::from("secret").into(),
     };
 
-    let mut auth = ManagesieveAuthenticate::new(creds, ManagesieveAuthenticateOptions::default());
+    let opts = ManagesieveAuthenticateOptions::default();
+    let coroutine = pin!(managesieve_authenticate(IO, HANDLE, creds, opts));
+    let mut buffer = ReadBuffer::new(4096, 2 * MAX_RESPONSE);
+    let mut pump = Pump::<Managesieve, _, _>::new(coroutine, &mut buffer);
     let mut reads = reads.iter();
     let mut fed = 0;
     let mut allocated = 0;
     let mut eof = false;
-    let mut arg: Option<&[u8]> = None;
 
     loop {
         let before = ALLOCATED.get();
-        let state = auth.resume(arg.take());
+        let state = pump.resume();
         allocated += ALLOCATED.get() - before;
 
         assert!(
@@ -187,22 +203,26 @@ fn check_authenticate(reads: &[&[u8]]) {
         );
 
         match state {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(_)) => {}
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {
+            PumpState::Yielded {
+                request: ManagesieveYield::Write(_),
+                answer,
+            } => answer.reply(ManagesieveOutput::Write(Ok(()))),
+            PumpState::Yielded {
+                request: ManagesieveYield::Read((handle, _)),
+                mut answer,
+            } => {
                 assert!(!eof, "asks for a read after EOF");
 
-                match reads.next() {
-                    Some(read) => {
-                        fed += read.len();
-                        arg = Some(read);
-                    }
-                    None => {
-                        eof = true;
-                        arg = Some(b"");
-                    }
-                }
+                let read = reads.next().copied().unwrap_or_default();
+                eof = read.is_empty();
+                fed += read.len();
+
+                let spare = answer.spare(handle).expect("buffer room");
+                spare[..read.len()].copy_from_slice(read);
+                answer.filled(handle, read.len());
             }
-            ManagesieveCoroutineState::Complete(_) => return,
+            PumpState::Yielded { .. } => panic!("the exchange asks nothing but reads and writes"),
+            PumpState::Complete(_) => return,
         }
     }
 }

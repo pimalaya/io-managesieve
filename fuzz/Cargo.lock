@@ -64,10 +64,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-free"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#9732ab36aa5cff5817569349461dacf2d415729f"
+
+[[package]]
 name = "io-managesieve"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64",
+ "io-free",
  "io-sasl",
  "log",
  "secrecy",
@@ -79,6 +85,7 @@ name = "io-managesieve-fuzz"
 version = "0.0.0"
 dependencies = [
  "arbitrary",
+ "io-free",
  "io-managesieve",
  "io-sasl",
  "libfuzzer-sys",

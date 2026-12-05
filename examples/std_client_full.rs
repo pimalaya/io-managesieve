@@ -3,7 +3,10 @@
 //! greeting, optionally upgrade via STARTTLS, then run the SASL
 //! exchange. It returns the client together with the capabilities the
 //! server last reported, so no extra round trip is needed to read them.
-//! Requires the `rustls-ring` (or `rustls-aws` / `native-tls`) feature.
+//!
+//! The TLS provider is the application's: this example takes rustls
+//! with ring, which the development dependencies enable on
+//! pimalaya-stream.
 //!
 //! Run with:
 //! `URL=sieves://mail.example.org LOGIN=alice PASSWORD=secret cargo run --example std_client_full`

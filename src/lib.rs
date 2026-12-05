@@ -4,11 +4,11 @@
 
 //! # io-managesieve
 //!
-//! I/O-free ManageSieve client coroutines: every network exchange is a
-//! resumable state machine emitting read and write requests instead of
-//! performing I/O itself, so the caller owns the socket and pumps the
-//! coroutine (see the std feature for a ready-made std-blocking
-//! pump).
+//! I/O-free ManageSieve client coroutines on [io-free](io_free): every
+//! network exchange is a plain `async fn` asking its host for reads and
+//! writes instead of performing I/O itself, so the caller owns the
+//! socket and pumps the coroutine (see the std feature for a ready-made
+//! std-blocking host).
 //!
 //! ManageSieve ([RFC 5804]) is how a user edits the Sieve scripts a
 //! sealed mail server runs on their behalf: list them, download one,
@@ -21,31 +21,32 @@
 //!
 //! The response vocabulary ([`rfc5804::response`]) is always compiled.
 //! `client`, on by default, adds the coroutines, the session and the
-//! command modules, with base64, io-sasl, log and secrecy; `scram` and
-//! `cram-md5` add their SASL mechanisms to it, and `url` the session's
-//! URL reading. `std` adds the blocking client, and each TLS feature
-//! (`rustls-ring` by default, `rustls-aws`, `native-tls`) its connector.
+//! command modules, with base64, io-free, io-sasl, log and secrecy;
+//! `scram` and `cram-md5` add their SASL mechanisms to it, and `url` the
+//! session's URL reading. `std`, on by default, adds the blocking client
+//! on pimalaya-stream's network host. The crate picks no TLS provider:
+//! the application enables one on pimalaya-stream.
 //!
 //! ## The coroutine contract
 //!
-//! Every coroutine implements [`coroutine::ManagesieveCoroutine`],
-//! whose resume method takes an optional byte slice and yields a
-//! [`coroutine::ManagesieveCoroutineState`]: either an intermediate
-//! [`coroutine::ManagesieveYield`] asking the caller to read bytes from
-//! the stream (fed back on the next resume, an empty slice signalling
-//! EOF) or to write the yielded bytes, or a terminal value carrying the
-//! result. Each module ships a runnable example of the pump loop, and
-//! [`client::ManagesieveClientStd`] implements it once for blocking std
-//! streams.
+//! Every coroutine is an `async fn` taking an [`Io`](io_free::io::Io)
+//! token and the handle of the stream it runs on, bounded by the
+//! requests it asks ([`coroutine::ManagesieveIo`] for a command,
+//! [`coroutine::ManagesieveSessionIo`] for the session), so it runs over
+//! [`coroutine::Managesieve`] or over any vocabulary of the application
+//! holding those requests. A host runs it with io-free's
+//! [`Pump`](io_free::pump::Pump), answering each read into its own read
+//! buffer: the bytes a response left unread stay there for the next
+//! coroutine on the stream. Each module ships a runnable example of the
+//! pump loop, and [`client::ManagesieveClientStd`] implements it once
+//! over pimalaya-stream.
 //!
-//! Most coroutines delegate their wire exchange to
-//! [`send::ManagesieveCommandSend`], the base coroutine owning the
-//! serialise, write, read and parse cycle; they only interpret the
-//! response. The exceptions are the pure read coroutines (the greeting
-//! and the capability refresh following a TLS upgrade), which own no
-//! write because nothing is sent first, and the authentication
-//! exchange, which reads a line at a time because it has to answer each
-//! challenge before the response is over.
+//! Most coroutines run their wire exchange through
+//! [`send::managesieve_send`], which writes the command then reads its
+//! response; they only interpret the response. The exceptions are the
+//! greeting, which reads a response written unprompted, and the
+//! authentication exchange, which reads a line at a time because it has
+//! to answer each challenge before the response is over.
 //!
 //! ## Layout: one folder for one RFC
 //!
@@ -59,13 +60,12 @@
 //! [`rfc5804::capability`] the set a server advertises.
 //!
 //! Code spanning the commands lives at the crate root: [`coroutine`]
-//! defines the coroutine contract and the managesieve_try macro,
-//! [`send`] the base read and send coroutines, [`session`] the
-//! composite session-opening coroutine, the private utils module the
-//! ACAP-style lexer and quoting the protocol borrows, and [`client`]
-//! the optional std-blocking client (std feature) exposing one
-//! method per coroutine plus, with a TLS feature enabled, an end-to-end
-//! connect covering transport, STARTTLS and SASL.
+//! defines the vocabulary and the bounds the coroutines ask, [`send`]
+//! the command exchange, [`session`] the session-opening coroutines,
+//! the private utils module the ACAP-style lexer and quoting the
+//! protocol borrows, and [`client`] the client traits and the optional
+//! std-blocking client (std feature), exposing one method per command
+//! plus an end-to-end connect covering transport, STARTTLS and SASL.
 //!
 //! ## One coroutine for every mechanism
 //!
@@ -76,19 +76,17 @@
 //! mechanism is a value here rather than a module. Server-first
 //! mechanisms come free of that, CRAM-MD5 being the one that needs it.
 //! The two Kerberos relays are refused by name, their exchange needing
-//! a yield vocabulary this crate does not have.
+//! a request vocabulary this crate does not have.
 //!
 //! ## Opening a session
 //!
-//! [`session`] provides
-//! [`session::ManagesieveSessionOpen`], the composite coroutine
-//! covering everything between an address and an authenticated session:
-//! transport selection, the greeting, the optional STARTTLS upgrade
-//! with a second capability read over TLS, and the SASL exchange. It
-//! yields transport requests (connect this socket, upgrade that one)
-//! alongside the usual reads and writes, so a caller on any runtime
-//! answers them with its own sockets and inherits the ordering. The std
-//! client is a thirty-line pump over it.
+//! [`session`] provides [`session::managesieve_session_open`], the
+//! coroutine covering everything between an address and an
+//! authenticated session: the connection, the greeting, the optional
+//! STARTTLS upgrade with a second capability read over TLS, and the SASL
+//! exchange. It asks transport requests (connect this socket, upgrade
+//! that one) alongside the usual reads and writes, so a host on any
+//! runtime answers them with its own sockets and inherits the ordering.
 //!
 //! By default the session refuses to send a password or a bearer token
 //! over a cleartext connection, which is the configuration RFC 5804

@@ -13,18 +13,24 @@
 
 use std::{
     io::{Read, Write},
-    net::{SocketAddr, TcpListener, TcpStream},
+    net::{SocketAddr, TcpListener},
     thread::{self, JoinHandle},
 };
 
 use io_managesieve::{
-    client::{ManagesieveClient, ManagesieveClientError, ManagesieveClientStd},
+    client::{
+        ManagesieveClient, ManagesieveClientError, ManagesieveClientStd,
+        ManagesieveClientStdConnectOptions,
+    },
     rfc5804::{
         authenticate::ManagesieveAuthenticateOptions,
+        capability::ManagesieveCapabilities,
         response::{ManagesieveResponseCode, ManagesieveStatus},
     },
 };
 use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds, rfc4752::gssapi::SaslGssapiCreds};
+use pimalaya_stream::proxy::Proxy;
+use url::Url;
 
 const GREETING: &[u8] = b"\"IMPLEMENTATION\" \"Fake ManageSieved\"\r\n\
                           \"SASL\" \"PLAIN\"\r\n\
@@ -36,9 +42,11 @@ const SCRIPT: &[u8] = b"require [\"fileinto\"];\n";
 
 const AUTH_PLAIN: &[u8] = b"AUTHENTICATE \"PLAIN\" \"AGFsaWNlAHNlY3JldA==\"\r\n";
 
+/// A literal script name keeps whatever bytes it was stored with,
+/// newline included, which a quoted name could not carry.
 #[test]
 fn a_whole_script_lifecycle_runs_over_one_connection() {
-    let (mut client, server) = serve(vec![
+    let (mut client, capabilities, server) = serve(vec![
         (AUTH_PLAIN.to_vec(), b"OK \"Logged in.\"\r\n".to_vec()),
         (b"HAVESPACE \"main\" 22\r\n".to_vec(), b"OK\r\n".to_vec()),
         (
@@ -77,7 +85,6 @@ fn a_whole_script_lifecycle_runs_over_one_connection() {
         (b"LOGOUT\r\n".to_vec(), b"OK\r\n".to_vec()),
     ]);
 
-    let capabilities = client.greeting().unwrap();
     assert_eq!(capabilities.implementation().unwrap(), "Fake ManageSieved");
     assert_eq!(capabilities.sasl(), ["PLAIN"]);
     assert_eq!(capabilities.version().unwrap(), "1.0");
@@ -99,8 +106,6 @@ fn a_whole_script_lifecycle_runs_over_one_connection() {
     assert_eq!(scripts.len(), 2);
     assert_eq!(scripts[0].name, "main");
     assert!(!scripts[0].active);
-    // NOTE: a literal name keeps whatever bytes it was stored with,
-    // newline included, which a quoted name could not carry.
     assert_eq!(scripts[1].name, "summer\n");
     assert!(scripts[1].active);
 
@@ -121,36 +126,31 @@ fn a_whole_script_lifecycle_runs_over_one_connection() {
     server.join().unwrap();
 }
 
+/// The client sends STARTTLS and UNAUTHENTICATE as commands of its own,
+/// on the stream its session opened. Nothing here negotiates TLS: the
+/// upgrade belongs to the session opener.
 #[test]
-fn a_caller_upgrading_by_hand_swaps_the_stream_between_commands() {
-    // NOTE: the sequence the light client documents. Nothing here
-    // negotiates TLS, the point being that a caller may replace the
-    // stream between two commands and carry on against the same
-    // session.
-    let (address, server) = spawn(vec![
+fn starttls_and_unauthenticate_run_on_the_connected_session() {
+    let (mut client, capabilities, server) = serve(vec![
         (b"STARTTLS\r\n".to_vec(), b"OK\r\n".to_vec()),
         (b"UNAUTHENTICATE\r\n".to_vec(), b"OK\r\n".to_vec()),
     ]);
 
-    let stream = TcpStream::connect(address).unwrap();
-    let upgraded = stream.try_clone().unwrap();
-    let mut client = ManagesieveClientStd::new(stream);
-
-    let capabilities = client.greeting().unwrap();
     assert!(!capabilities.starttls());
     assert!(ManagesieveClientStd::default_alpn().is_empty());
     assert_eq!(ManagesieveClientStd::default_port("sieve"), 4190);
 
     client.starttls().unwrap();
-    client.set_stream(upgraded);
     client.unauthenticate().unwrap();
 
     server.join().unwrap();
 }
 
+/// The raw passthrough hands a rejection back rather than raising it,
+/// since seeing the reply is what a caller asked for.
 #[test]
 fn a_rejection_carries_its_response_code_all_the_way_up() {
-    let (mut client, server) = serve(vec![
+    let (mut client, _, server) = serve(vec![
         (
             b"DELETESCRIPT \"main\"\r\n".to_vec(),
             b"NO (ACTIVE) \"You may not delete an active script\"\r\n".to_vec(),
@@ -165,8 +165,6 @@ fn a_rejection_carries_its_response_code_all_the_way_up() {
         ),
     ]);
 
-    client.greeting().unwrap();
-
     let err = client.delete_script("main".into()).unwrap_err();
     assert_eq!(
         err.to_string(),
@@ -178,8 +176,6 @@ fn a_rejection_carries_its_response_code_all_the_way_up() {
         .unwrap_err();
     assert!(err.to_string().contains("line 1: Syntax error"));
 
-    // NOTE: the raw passthrough hands a rejection back rather than
-    // raising it, since seeing the reply is what a caller asked for.
     let response = client.raw(b"DELETESCRIPT \"main\"".to_vec()).unwrap();
     assert_eq!(response.completion.status, ManagesieveStatus::No);
     assert_eq!(
@@ -190,35 +186,32 @@ fn a_rejection_carries_its_response_code_all_the_way_up() {
     server.join().unwrap();
 }
 
+/// The exchange published in RFC 7677 section 3, base64 as ManageSieve
+/// carries it. Reproducing it whole is what proves the framing carries
+/// SCRAM rather than merely compiling against it. The server-final rides
+/// in the SASL response code, which is the round trip RFC 5804 section
+/// 2.1 lets a server save, and which a mutual mechanism still has to be
+/// given before the exchange is closed.
 #[cfg(feature = "scram")]
 #[test]
 fn scram_runs_its_whole_exchange_and_verifies_the_server() {
     use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
 
-    // NOTE: the exchange published in RFC 7677 section 3, base64 as
-    // ManageSieve carries it. Reproducing it whole is what proves the
-    // framing carries SCRAM rather than merely compiling against it.
     const CLIENT_FIRST: &str = "biwsbj11c2VyLHI9ck9wck5HZndFYmVSV2diTkVrcU8=";
     const SERVER_FIRST: &str = "cj1yT3ByTkdmd0ViZVJXZ2JORWtxTyVodllEcFdVYTJSYVRDQWZ1eEZJbGopaE5sRiRrMCxzPVcyMlphSjBTTlk3c29Fc1VFamI2Z1E9PSxpPTQwOTY=";
     const CLIENT_FINAL: &str = "Yz1iaXdzLHI9ck9wck5HZndFYmVSV2diTkVrcU8laHZZRHBXVWEyUmFUQ0FmdXhGSWxqKWhObEYkazAscD1kSHpiWmFwV0lrNGpVaE4rVXRlOXl0YWc5empmTUhnc3FtbWl6N0FuZFZRPQ==";
     const SERVER_FINAL: &str = "dj02cnJpVFJCaTIzV3BSUi93dHVwK21NaFVaVW4vZEI1bkxUSlJzamw5NUc0PQ==";
 
-    let (mut client, server) = serve(vec![
+    let (mut client, _, server) = serve(vec![
         (
             format!("AUTHENTICATE \"SCRAM-SHA-256\" \"{CLIENT_FIRST}\"\r\n").into_bytes(),
             format!("\"{SERVER_FIRST}\"\r\n").into_bytes(),
         ),
         (
             format!("\"{CLIENT_FINAL}\"\r\n").into_bytes(),
-            // NOTE: the server-final rides in the SASL response code,
-            // which is the round trip RFC 5804 section 2.1 lets a
-            // server save, and which a mutual mechanism still has to be
-            // given before the exchange is closed.
             format!("OK (SASL \"{SERVER_FINAL}\")\r\n").into_bytes(),
         ),
     ]);
-
-    client.greeting().unwrap();
 
     let creds = SaslScramCreds {
         username: String::from("user"),
@@ -237,6 +230,8 @@ fn scram_runs_its_whole_exchange_and_verifies_the_server() {
     server.join().unwrap();
 }
 
+/// A success reply cannot stand in for a proof the server never gave,
+/// which is the whole point of mutual authentication.
 #[cfg(feature = "scram")]
 #[test]
 fn scram_refuses_an_exchange_that_ended_before_it_verified_anything() {
@@ -244,12 +239,10 @@ fn scram_refuses_an_exchange_that_ended_before_it_verified_anything() {
 
     const CLIENT_FIRST: &str = "biwsbj11c2VyLHI9ck9wck5HZndFYmVSV2diTkVrcU8=";
 
-    let (mut client, server) = serve(vec![(
+    let (mut client, _, server) = serve(vec![(
         format!("AUTHENTICATE \"SCRAM-SHA-256\" \"{CLIENT_FIRST}\"\r\n").into_bytes(),
         b"OK \"Logged in.\"\r\n".to_vec(),
     )]);
-
-    client.greeting().unwrap();
 
     let creds = SaslScramCreds {
         username: String::from("user"),
@@ -263,8 +256,6 @@ fn scram_refuses_an_exchange_that_ended_before_it_verified_anything() {
         ..Default::default()
     };
 
-    // NOTE: a success reply cannot stand in for a proof the server
-    // never gave, which is the whole point of mutual authentication.
     let err = client
         .authenticate(Sasl::ScramSha256(creds), opts)
         .unwrap_err();
@@ -276,9 +267,7 @@ fn scram_refuses_an_exchange_that_ended_before_it_verified_anything() {
 
 #[test]
 fn an_unsupported_mechanism_is_named_rather_than_skipped() {
-    let (mut client, server) = serve(Vec::new());
-
-    client.greeting().unwrap();
+    let (mut client, _, server) = serve(Vec::new());
 
     let creds = SaslGssapiCreds {
         token: b"token".to_vec(),
@@ -301,17 +290,13 @@ fn an_unsupported_mechanism_is_named_rather_than_skipped() {
     server.join().unwrap();
 }
 
-#[cfg(any(
-    feature = "rustls-aws",
-    feature = "rustls-ring",
-    feature = "native-tls"
-))]
 mod connect {
     use io_managesieve::{
         client::{ManagesieveClientStd, ManagesieveClientStdConnectOptions},
         session::{ManagesieveSessionOpenError, ManagesieveSessionOpenOptions},
     };
     use io_sasl::mechanism::SaslMechanism;
+    use pimalaya_stream::proxy::Proxy;
     use url::Url;
 
     use crate::{AUTH_PLAIN, plain, spawn};
@@ -329,6 +314,7 @@ mod connect {
         let url = Url::parse(&format!("sieve://{address}")).unwrap();
 
         let opts = ManagesieveClientStdConnectOptions {
+            proxy: Proxy::None,
             sasl: Some(plain()),
             session: ManagesieveSessionOpenOptions {
                 allow_cleartext_auth: true,
@@ -350,6 +336,7 @@ mod connect {
         let (address, server) = spawn(Vec::new());
         let url = Url::parse(&format!("sieve://{address}")).unwrap();
         let opts = ManagesieveClientStdConnectOptions {
+            proxy: Proxy::None,
             sasl: Some(plain()),
             ..Default::default()
         };
@@ -376,13 +363,24 @@ fn plain() -> Sasl {
     .into()
 }
 
-/// Starts a server answering `script` in order, and a client wired to
-/// it.
-fn serve(script: Vec<(Vec<u8>, Vec<u8>)>) -> (ManagesieveClientStd, JoinHandle<()>) {
+/// Starts a server answering `script` in order, and a client connected
+/// to it, with the capabilities the greeting advertised.
+fn serve(
+    script: Vec<(Vec<u8>, Vec<u8>)>,
+) -> (
+    ManagesieveClientStd,
+    ManagesieveCapabilities,
+    JoinHandle<()>,
+) {
     let (address, server) = spawn(script);
-    let stream = TcpStream::connect(address).unwrap();
+    let url = Url::parse(&format!("sieve://{address}")).unwrap();
+    let opts = ManagesieveClientStdConnectOptions {
+        proxy: Proxy::None,
+        ..Default::default()
+    };
+    let (client, capabilities) = ManagesieveClientStd::connect(&url, opts).unwrap();
 
-    (ManagesieveClientStd::new(stream), server)
+    (client, capabilities, server)
 }
 
 /// Starts a server answering `script` in order.

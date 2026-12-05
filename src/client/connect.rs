@@ -1,31 +1,27 @@
-//! End-to-end connect for the std client, the half that needs a TLS
-//! provider.
+//! End-to-end connect for the std client.
 //!
-//! The module is gated once where it is declared, so nothing inside
-//! repeats the feature list. It holds [`ManagesieveClientStd::connect`]
-//! and the one decision the coroutines cannot make for themselves:
-//! drawing a SCRAM client nonce when the caller supplied none.
+//! It holds [`ManagesieveClientStd::connect`] and the one decision the
+//! coroutines cannot make for themselves: drawing a SCRAM client nonce
+//! when the caller supplied none.
+
+use core::time::Duration;
 
 #[cfg(feature = "scram")]
 use alloc::vec::Vec;
 
-use std::io::{self, Read, Write};
-
 use io_sasl::mechanism::Sasl;
 #[cfg(feature = "scram")]
 use io_sasl::rfc5802::SaslScramCreds;
-use pimalaya_stream::{
-    proxy::Proxy,
-    stream::{Stream, TcpConnectOptions, TlsConnectOptions, UnixConnectOptions},
-    tls::Tls,
-};
+use pimalaya_stream::{net::NetHost, proxy::Proxy, tls::Tls};
 #[cfg(feature = "scram")]
 use rand::{RngExt, distr::Alphanumeric, rng};
 use url::Url;
 
 use crate::{
-    client::{ManagesieveClientError, ManagesieveClientStd, READ_BUFFER_SIZE},
-    coroutine::*,
+    client::{
+        HANDLE, IO, MANAGESIEVE_READ_TIMEOUT, ManagesieveClient, ManagesieveClientError,
+        ManagesieveClientStd,
+    },
     rfc5804::capability::ManagesieveCapabilities,
     session::*,
 };
@@ -33,16 +29,22 @@ use crate::{
 /// Optional settings for [`ManagesieveClientStd::connect`].
 ///
 /// The default uses the TLS backend default, resolves the proxy from
-/// the environment, skips authentication and follows the session
-/// defaults.
-#[derive(Clone, Debug, Default)]
+/// the environment, skips authentication, follows the session defaults
+/// and waits [`MANAGESIEVE_READ_TIMEOUT`] at most for a read.
+#[derive(Clone, Debug)]
 pub struct ManagesieveClientStdConnectOptions {
     /// How the TLS transports are secured, implicit or via STARTTLS
     /// (see [`ManagesieveSessionOpenOptions::starttls`]).
     ///
-    /// It carries the rustls/native-tls options and the ALPN list,
-    /// which is empty by default because ManageSieve has no registered
-    /// identifier (see [`ManagesieveClientStd::default_alpn`]).
+    /// It carries the rustls/native-tls options; the provider itself is
+    /// one the application enabled on pimalaya-stream. The session asks
+    /// its ALPN protocols from [`ManagesieveSessionOpenOptions::alpn`],
+    /// empty by default because ManageSieve has no registered identifier
+    /// (see [`ManagesieveClientStd::default_alpn`]); when that list is
+    /// empty, the ALPN list of these options (`tls.rustls.alpn`) takes
+    /// its place, and when both are set and differ,
+    /// [`ManagesieveClientStd::connect`] fails with
+    /// [`ManagesieveClientError::AlpnConflict`] before connecting.
     pub tls: Tls,
     /// How the TCP and TLS transports reach the server.
     ///
@@ -58,8 +60,26 @@ pub struct ManagesieveClientStdConnectOptions {
     /// 5802 is concerned; a caller wanting its own passes it in the
     /// credentials.
     pub sasl: Option<Sasl>,
-    /// The protocol options handed to [`ManagesieveSessionOpen`].
+    /// The protocol options handed to [`managesieve_session_open`].
     pub session: ManagesieveSessionOpenOptions,
+    /// How long a read waits for the server, `None` waiting for ever.
+    ///
+    /// Defaults to [`MANAGESIEVE_READ_TIMEOUT`]: a server gone silent, or
+    /// a connection a middle-box dropped, fails the command rather than
+    /// blocking it.
+    pub read_timeout: Option<Duration>,
+}
+
+impl Default for ManagesieveClientStdConnectOptions {
+    fn default() -> Self {
+        Self {
+            tls: Tls::default(),
+            proxy: Proxy::default(),
+            sasl: None,
+            session: ManagesieveSessionOpenOptions::default(),
+            read_timeout: Some(MANAGESIEVE_READ_TIMEOUT),
+        }
+    }
 }
 
 impl ManagesieveClientStd {
@@ -69,17 +89,18 @@ impl ManagesieveClientStd {
     /// `sieve://` is plain TCP, `sieves://` is implicit TLS and
     /// `unix://` is a local socket reaching a proxy; both network
     /// schemes default to port 4190, which is the only one ManageSieve
-    /// registers. `opts.session.starttls = true` is only valid on a
-    /// cleartext transport.
+    /// registers. `opts.session.starttls = true` is only valid on a TCP
+    /// transport.
     ///
-    /// Every protocol decision belongs to [`ManagesieveSessionOpen`],
+    /// Every protocol decision belongs to [`managesieve_session_open`],
     /// including the refusal to send a password over a cleartext
-    /// connection; this method only answers its transport requests with
-    /// [`Stream`]. A caller on another runtime pumps the same coroutine
-    /// with its own sockets.
+    /// connection; this method builds a [`NetHost`] from the TLS and
+    /// proxy options and runs the session through the client's own pump,
+    /// which answers its requests with the host. The commands then run on
+    /// the handle the session opened. A caller on another runtime pumps
+    /// the same coroutine with its own sockets.
     ///
-    /// Returns the authenticated client and the capabilities the server
-    /// last reported.
+    /// Returns the client and the capabilities the server last reported.
     pub fn connect(
         url: &Url,
         opts: ManagesieveClientStdConnectOptions,
@@ -88,72 +109,28 @@ impl ManagesieveClientStd {
             tls,
             proxy,
             sasl,
-            session,
+            mut session,
+            read_timeout,
         } = opts;
+
+        if session.alpn.is_empty() {
+            session.alpn = tls.rustls.alpn.clone();
+        } else if !tls.rustls.alpn.is_empty() && tls.rustls.alpn != session.alpn {
+            return Err(ManagesieveClientError::AlpnConflict {
+                tls: tls.rustls.alpn,
+                session: session.alpn,
+            });
+        }
 
         let transport = ManagesieveSessionTransport::from_url(url)?;
         let sasl = sasl.map(with_client_nonce);
-        let mut session = ManagesieveSessionOpen::new(transport, sasl, session);
-        let mut stream: Option<Stream> = None;
-        let mut buf = [0u8; READ_BUFFER_SIZE];
-        let mut arg: Option<&[u8]> = None;
+        let mut client = Self::with_host(NetHost::new(tls, proxy), HANDLE);
+        client.read_timeout = read_timeout;
+        let open = managesieve_session_open(IO, &transport, sasl, session);
+        let (handle, data) = client.run(open)?;
+        client.handle = handle;
 
-        // NOTE: the state machine always asks for a connect before any
-        // read, write or upgrade, so the stream is open by the time
-        // those arrive.
-        let missing = || io::Error::other("ManageSieve session yielded I/O before connecting");
-
-        loop {
-            match session.resume(arg.take()) {
-                ManagesieveCoroutineState::Complete(Err(err)) => return Err(err.into()),
-                ManagesieveCoroutineState::Complete(Ok(data)) => {
-                    let stream = stream.ok_or_else(missing)?;
-                    return Ok((Self::new(stream), data.capabilities));
-                }
-                ManagesieveCoroutineState::Yielded(
-                    ManagesieveSessionOpenYield::WantsTcpConnect { host, port },
-                ) => {
-                    let opts = TcpConnectOptions {
-                        proxy: proxy.clone(),
-                        ..Default::default()
-                    };
-
-                    stream = Some(Stream::connect_tcp(host, port, opts)?);
-                }
-                ManagesieveCoroutineState::Yielded(
-                    ManagesieveSessionOpenYield::WantsTlsConnect { host, port },
-                ) => {
-                    let opts = TlsConnectOptions {
-                        tls: tls.clone(),
-                        proxy: proxy.clone(),
-                        ..Default::default()
-                    };
-
-                    stream = Some(Stream::connect_tls(host, port, opts)?);
-                }
-                ManagesieveCoroutineState::Yielded(
-                    ManagesieveSessionOpenYield::WantsUnixConnect(path),
-                ) => {
-                    let opts = UnixConnectOptions::default();
-                    stream = Some(Stream::connect_unix(path, opts)?);
-                }
-                ManagesieveCoroutineState::Yielded(
-                    ManagesieveSessionOpenYield::WantsTlsUpgrade,
-                ) => {
-                    let plain = stream.take().ok_or_else(missing)?;
-                    stream = Some(plain.upgrade_tls(&tls)?);
-                }
-                ManagesieveCoroutineState::Yielded(ManagesieveSessionOpenYield::WantsRead) => {
-                    let count = stream.as_mut().ok_or_else(missing)?.read(&mut buf)?;
-                    arg = Some(&buf[..count]);
-                }
-                ManagesieveCoroutineState::Yielded(ManagesieveSessionOpenYield::WantsWrite(
-                    bytes,
-                )) => {
-                    stream.as_mut().ok_or_else(missing)?.write_all(&bytes)?;
-                }
-            }
-        }
+        Ok((client, data.capabilities))
     }
 }
 

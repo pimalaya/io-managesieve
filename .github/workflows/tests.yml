@@ -28,7 +28,7 @@ jobs:
         run: nix develop -c cargo test --no-default-features --features client
       - name: The url scheme table, without the blocking client
         run: nix develop -c cargo test --no-default-features --features client,url
-      - name: The blocking client over a caller-owned stream, without url
+      - name: The client traits and the blocking client, no TLS provider
         run: nix develop -c cargo test --no-default-features --features std
       - name: The default set
         run: nix develop -c cargo test

@@ -21,46 +21,57 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_managesieve::{
-//!     coroutine::{ManagesieveCoroutine, ManagesieveCoroutineState, ManagesieveYield},
-//!     rfc5804::greeting::ManagesieveGreetingGet,
+//!     coroutine::{Managesieve, ManagesieveOutput, ManagesieveYield},
+//!     rfc5804::greeting::managesieve_greeting_get,
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated when implicit)
 //! let mut stream = TcpStream::connect("localhost:4190").unwrap();
 //!
-//! let mut buf = [0u8; 4096];
-//!
-//! let mut coroutine = ManagesieveGreetingGet::new();
-//! let mut arg = None;
+//! let io = Io::<Managesieve>::new();
+//! let coroutine = pin!(managesieve_greeting_get(io, Handle(0)));
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Managesieve, _, _>::new(coroutine, buffer);
 //!
 //! let capabilities = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ManagesieveCoroutineState::Complete(Ok(capabilities)) => break capabilities,
-//!         ManagesieveCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//!     match pump.resume() {
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ManagesieveYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ManagesieveOutput::Write(Ok(())));
+//!             }
+//!             ManagesieveYield::Read((handle, _)) => {
+//!                 let spare = answer.spare(handle).unwrap();
+//!                 let n = stream.read(spare).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("a command only reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output.unwrap(),
 //!     }
 //! };
 //!
-//! println!("{}", capabilities);
+//! println!("{capabilities}");
 //! ```
 
-use core::fmt;
-
+use io_free::{io::Io, net::Handle};
 use log::debug;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    managesieve_try,
+    coroutine::ManagesieveIo,
     rfc5804::{
         capability::ManagesieveCapabilities,
         response::{ManagesieveCompletion, ManagesieveStatus},
@@ -69,7 +80,7 @@ use crate::{
 };
 
 /// Failure causes while reading a ManageSieve greeting.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum ManagesieveGreetingGetError {
     /// The server greeted with NO or BYE, refusing the connection.
     #[error("ManageSieve greeting failed: {0}")]
@@ -78,7 +89,9 @@ pub enum ManagesieveGreetingGetError {
     ///
     /// Nothing follows a greeting, so their presence means an attacker
     /// injected commands the server would replay inside the TLS session
-    /// a STARTTLS upgrade is about to open.
+    /// a STARTTLS upgrade is about to open. The bytes stay unread in the
+    /// host's buffer: the stream must not be upgraded, nor that buffer
+    /// read once it is.
     #[error("ManageSieve greeting carried trailing bytes: refusing the session")]
     Injection,
     /// The underlying read failed.
@@ -86,83 +99,51 @@ pub enum ManagesieveGreetingGetError {
     Send(#[from] ManagesieveCommandSendError),
 }
 
-/// I/O-free ManageSieve greeting coroutine.
-pub struct ManagesieveGreetingGet {
-    state: State,
-}
+/// Reads the greeting and returns the capabilities it advertises.
+///
+/// Fails with [`ManagesieveGreetingGetError::Injection`] when the host
+/// holds bytes past it, before looking at its status.
+pub async fn managesieve_greeting_get<V: ManagesieveIo>(
+    io: Io<V>,
+    handle: Handle,
+) -> Result<ManagesieveCapabilities, ManagesieveGreetingGetError> {
+    debug!("read greeting");
+    let response = managesieve_response_read(io, handle).await?;
 
-impl ManagesieveGreetingGet {
-    /// Creates the coroutine.
-    pub fn new() -> Self {
-        Self {
-            state: State::Read(ManagesieveResponseRead::new()),
-        }
+    if managesieve_unread(io, handle).await > 0 {
+        return Err(ManagesieveGreetingGetError::Injection);
     }
-}
 
-impl Default for ManagesieveGreetingGet {
-    fn default() -> Self {
-        Self::new()
+    if response.completion.status != ManagesieveStatus::Ok {
+        return Err(ManagesieveGreetingGetError::Rejected(response.completion));
     }
-}
 
-impl ManagesieveCoroutine for ManagesieveGreetingGet {
-    type Yield = ManagesieveYield;
-    type Return = Result<ManagesieveCapabilities, ManagesieveGreetingGetError>;
+    let capabilities = ManagesieveCapabilities::parse(&response.data);
+    debug!("greeting read");
 
-    fn resume(
-        &mut self,
-        arg: Option<&[u8]>,
-    ) -> ManagesieveCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Read(read) => {
-                let out = managesieve_try!(read, arg);
-
-                if !out.trailing.is_empty() {
-                    let err = ManagesieveGreetingGetError::Injection;
-                    return ManagesieveCoroutineState::Complete(Err(err));
-                }
-
-                if out.response.completion.status != ManagesieveStatus::Ok {
-                    let err = ManagesieveGreetingGetError::Rejected(out.response.completion);
-                    return ManagesieveCoroutineState::Complete(Err(err));
-                }
-
-                let capabilities = ManagesieveCapabilities::parse(&out.response.data);
-                debug!("greeting read");
-
-                ManagesieveCoroutineState::Complete(Ok(capabilities))
-            }
-        }
-    }
-}
-
-enum State {
-    Read(ManagesieveResponseRead),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Read(_) => f.write_str("read greeting"),
-        }
-    }
+    Ok(capabilities)
 }
 
 #[cfg(test)]
 mod tests {
     use alloc::string::ToString;
 
-    use crate::rfc5804::greeting::*;
+    use io_free::io::Io;
+
+    use crate::{
+        coroutine::{
+            Managesieve,
+            script::{HANDLE, Step::*, run, script},
+        },
+        rfc5804::greeting::*,
+    };
+
+    const IO: Io<Managesieve> = Io::new();
 
     #[test]
     fn success_returns_the_capabilities() {
-        let mut greeting = ManagesieveGreetingGet::new();
-
-        expect_wants_read(&mut greeting);
-
         let reply = b"\"IMPLEMENTATION\" \"Example1\"\r\n\"STARTTLS\"\r\nOK\r\n";
-        let capabilities = expect_complete_ok(&mut greeting, reply);
+        let capabilities = script(managesieve_greeting_get(IO, HANDLE), &[Read(reply)]).unwrap();
 
         assert_eq!(capabilities.implementation().unwrap(), "Example1");
         assert!(capabilities.starttls());
@@ -170,11 +151,9 @@ mod tests {
 
     #[test]
     fn rejected_returns_rejected_error() {
-        let mut greeting = ManagesieveGreetingGet::new();
-        expect_wants_read(&mut greeting);
-
         let reply = b"BYE \"Too many connections\"\r\n";
-        let err = expect_complete_err(&mut greeting, reply);
+        let err = script(managesieve_greeting_get(IO, HANDLE), &[Read(reply)]).unwrap_err();
+
         let ManagesieveGreetingGetError::Rejected(completion) = err else {
             panic!("expected Rejected, got {err:?}");
         };
@@ -182,53 +161,29 @@ mod tests {
         assert_eq!(completion.to_string(), "BYE Too many connections");
     }
 
+    /// The injected command rides in the same segment as the greeting,
+    /// so the server would replay it once TLS is up: it stays unread.
     #[test]
     fn trailing_bytes_return_injection_error() {
-        let mut greeting = ManagesieveGreetingGet::new();
-        expect_wants_read(&mut greeting);
+        let run = run(
+            managesieve_greeting_get(IO, HANDLE),
+            &[Read(b"OK\r\nNOOP\r\n")],
+        );
 
-        // NOTE: the injected command rides in the same segment as the
-        // greeting, so the server would replay it once TLS is up.
-        let err = expect_complete_err(&mut greeting, b"OK\r\nNOOP\r\n");
-        assert_eq!(err, ManagesieveGreetingGetError::Injection);
+        assert!(matches!(
+            run.output,
+            Err(ManagesieveGreetingGetError::Injection)
+        ));
+        assert_eq!(run.unread, b"NOOP\r\n");
     }
 
     #[test]
     fn eof_returns_eof_error() {
-        let mut greeting = ManagesieveGreetingGet::new();
-        expect_wants_read(&mut greeting);
+        let err = script(managesieve_greeting_get(IO, HANDLE), &[Read(b"")]).unwrap_err();
 
-        let err = expect_complete_err(&mut greeting, b"");
         assert!(matches!(
             err,
             ManagesieveGreetingGetError::Send(ManagesieveCommandSendError::Eof)
         ));
-    }
-
-    fn expect_wants_read(cor: &mut ManagesieveGreetingGet) {
-        match cor.resume(None) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(
-        cor: &mut ManagesieveGreetingGet,
-        reply: &[u8],
-    ) -> ManagesieveCapabilities {
-        match cor.resume(Some(reply)) {
-            ManagesieveCoroutineState::Complete(Ok(capabilities)) => capabilities,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ManagesieveGreetingGet,
-        reply: &[u8],
-    ) -> ManagesieveGreetingGetError {
-        match cor.resume(Some(reply)) {
-            ManagesieveCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
     }
 }

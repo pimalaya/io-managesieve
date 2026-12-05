@@ -29,4 +29,15 @@ The response parser SHALL be hand-written rather than built on a parser-combinat
 The raw coroutine SHALL send what the caller wrote, adding the CRLF when it is missing, and SHALL return the parsed response rather than an interpretation of it: a NO or BYE reaches the caller as itself.
 
 ### Requirement: Injection refusal
-The greeting coroutine and the STARTTLS coroutine SHALL fail when the server sends bytes past their response, rather than returning them. Nothing legitimate follows either, and the caller is about to open a TLS session those bytes would be replayed inside.
+The greeting coroutine and the STARTTLS coroutine SHALL fail when the host holds bytes past their response, leaving them unread. Nothing legitimate follows either, and the caller is about to open a TLS session those bytes would be replayed inside.
+
+### Requirement: Stale lines
+The whole logical lines read before a command is written SHALL answer nothing: the exchange SHALL skip them before writing, but for a BYE completion, which the read SHALL take as the completion ending the command. A line not read whole, or one that does not parse, SHALL be left for the read.
+
+#### Scenario: A completion read early
+- GIVEN a read bringing a response and, past it, a data line and a NO
+- WHEN the next command is written and its OK read
+- THEN the command completes on its own OK, and the early lines are gone
+
+### Requirement: Bytes past a response
+The bytes past a response SHALL stay unread in the host's buffer for the next exchange on the stream.

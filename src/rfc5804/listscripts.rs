@@ -14,48 +14,63 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_managesieve::{
-//!     coroutine::{ManagesieveCoroutine, ManagesieveCoroutineState, ManagesieveYield},
-//!     rfc5804::listscripts::ManagesieveScriptList,
+//!     coroutine::{Managesieve, ManagesieveOutput, ManagesieveYield},
+//!     rfc5804::listscripts::managesieve_script_list,
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, authenticated)
 //! let mut stream = TcpStream::connect("localhost:4190").unwrap();
 //!
-//! let mut buf = [0u8; 4096];
-//!
-//! let mut coroutine = ManagesieveScriptList::new();
-//! let mut arg = None;
+//! let io = Io::<Managesieve>::new();
+//! let coroutine = pin!(managesieve_script_list(io, Handle(0)));
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Managesieve, _, _>::new(coroutine, buffer);
 //!
 //! let scripts = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ManagesieveCoroutineState::Complete(Ok(scripts)) => break scripts,
-//!         ManagesieveCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//!     match pump.resume() {
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ManagesieveYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ManagesieveOutput::Write(Ok(())));
+//!             }
+//!             ManagesieveYield::Read((handle, _)) => {
+//!                 let spare = answer.spare(handle).unwrap();
+//!                 let n = stream.read(spare).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("a command only reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output.unwrap(),
 //!     }
 //! };
 //!
-//! println!("{scripts:?}");
+//! for script in scripts {
+//!     println!("{script}");
+//! }
 //! ```
 
 use core::fmt;
 
 use alloc::{string::String, vec::Vec};
 
+use io_free::{io::Io, net::Handle};
 use log::debug;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    managesieve_try,
+    coroutine::ManagesieveIo,
     rfc5804::response::{ManagesieveCompletion, ManagesieveDataLine},
     send::*,
 };
@@ -102,7 +117,7 @@ impl From<ManagesieveScriptListCommand> for Vec<u8> {
 }
 
 /// Failure causes during the ManageSieve LISTSCRIPTS exchange.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum ManagesieveScriptListError {
     /// The server refused the command.
     #[error("ManageSieve LISTSCRIPTS failed: {0}")]
@@ -112,89 +127,51 @@ pub enum ManagesieveScriptListError {
     Send(#[from] ManagesieveCommandSendError),
 }
 
-/// I/O-free ManageSieve LISTSCRIPTS coroutine.
-pub struct ManagesieveScriptList {
-    state: State,
-}
+/// Sends `LISTSCRIPTS` and returns the scripts the server stores, the
+/// active one marked.
+pub async fn managesieve_script_list<V: ManagesieveIo>(
+    io: Io<V>,
+    handle: Handle,
+) -> Result<Vec<ManagesieveScript>, ManagesieveScriptListError> {
+    debug!("send listscripts");
+    let response = managesieve_send(io, handle, ManagesieveScriptListCommand).await?;
+    let response = response
+        .into_result()
+        .map_err(ManagesieveScriptListError::Rejected)?;
 
-impl ManagesieveScriptList {
-    /// Creates the coroutine.
-    pub fn new() -> Self {
-        let send = ManagesieveCommandSend::new(ManagesieveScriptListCommand);
-        Self {
-            state: State::Send(send),
-        }
-    }
-}
+    let scripts: Vec<_> = response
+        .data
+        .iter()
+        .filter_map(ManagesieveScript::parse)
+        .collect();
 
-impl Default for ManagesieveScriptList {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ManagesieveCoroutine for ManagesieveScriptList {
-    type Yield = ManagesieveYield;
-    type Return = Result<Vec<ManagesieveScript>, ManagesieveScriptListError>;
-
-    fn resume(
-        &mut self,
-        arg: Option<&[u8]>,
-    ) -> ManagesieveCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = managesieve_try!(send, arg);
-
-                let response = match out.response.into_result() {
-                    Ok(response) => response,
-                    Err(completion) => {
-                        let err = ManagesieveScriptListError::Rejected(completion);
-                        return ManagesieveCoroutineState::Complete(Err(err));
-                    }
-                };
-
-                let scripts: Vec<_> = response
-                    .data
-                    .iter()
-                    .filter_map(ManagesieveScript::parse)
-                    .collect();
-                debug!("listed {} scripts", scripts.len());
-
-                ManagesieveCoroutineState::Complete(Ok(scripts))
-            }
-        }
-    }
-}
-
-enum State {
-    Send(ManagesieveCommandSend<ManagesieveScriptListCommand>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send listscripts"),
-        }
-    }
+    debug!("listed {} scripts", scripts.len());
+    Ok(scripts)
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::ToString, vec::Vec};
+    use alloc::string::ToString;
 
-    use crate::rfc5804::listscripts::*;
+    use io_free::io::Io;
+
+    use crate::{
+        coroutine::{
+            Managesieve,
+            script::{HANDLE, Step::*, script},
+        },
+        rfc5804::listscripts::*,
+    };
+
+    const IO: Io<Managesieve> = Io::new();
 
     #[test]
     fn success_returns_the_scripts_and_marks_the_active_one() {
-        let mut list = ManagesieveScriptList::new();
-
-        let bytes = expect_wants_write(&mut list, None);
-        assert_eq!(bytes, b"LISTSCRIPTS\r\n");
-
-        expect_wants_read(&mut list);
-
-        let reply = b"\"summer_script\"\r\n{13}\r\nclever\"script\r\n\"main\" active\r\nOK\r\n";
-        let scripts = expect_complete_ok(&mut list, reply);
+        let steps = [
+            Write(b"LISTSCRIPTS\r\n"),
+            Read(b"\"summer_script\"\r\n{13}\r\nclever\"script\r\n\"main\" active\r\nOK\r\n"),
+        ];
+        let scripts = script(managesieve_script_list(IO, HANDLE), &steps).unwrap();
 
         assert_eq!(scripts.len(), 3);
         assert_eq!(scripts[0].to_string(), "summer_script");
@@ -205,20 +182,20 @@ mod tests {
 
     #[test]
     fn no_script_returns_an_empty_list() {
-        let mut list = ManagesieveScriptList::new();
-        expect_wants_write(&mut list, None);
-        expect_wants_read(&mut list);
+        let steps = [Write(b"LISTSCRIPTS\r\n"), Read(b"OK\r\n")];
+        let scripts = script(managesieve_script_list(IO, HANDLE), &steps).unwrap();
 
-        assert!(expect_complete_ok(&mut list, b"OK\r\n").is_empty());
+        assert!(scripts.is_empty());
     }
 
     #[test]
     fn rejected_returns_rejected_error() {
-        let mut list = ManagesieveScriptList::new();
-        expect_wants_write(&mut list, None);
-        expect_wants_read(&mut list);
+        let steps = [
+            Write(b"LISTSCRIPTS\r\n"),
+            Read(b"NO \"Authenticate first\"\r\n"),
+        ];
+        let err = script(managesieve_script_list(IO, HANDLE), &steps).unwrap_err();
 
-        let err = expect_complete_err(&mut list, b"NO \"Authenticate first\"\r\n");
         let ManagesieveScriptListError::Rejected(completion) = err else {
             panic!("expected Rejected, got {err:?}");
         };
@@ -228,45 +205,12 @@ mod tests {
 
     #[test]
     fn eof_returns_eof_error() {
-        let mut list = ManagesieveScriptList::new();
-        expect_wants_write(&mut list, None);
-        expect_wants_read(&mut list);
+        let steps = [Write(b"LISTSCRIPTS\r\n"), Read(b"")];
+        let err = script(managesieve_script_list(IO, HANDLE), &steps).unwrap_err();
 
-        let err = expect_complete_err(&mut list, b"");
         assert!(matches!(
             err,
             ManagesieveScriptListError::Send(ManagesieveCommandSendError::Eof)
         ));
-    }
-
-    fn expect_wants_write(cor: &mut ManagesieveScriptList, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ManagesieveScriptList) {
-        match cor.resume(None) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut ManagesieveScriptList, reply: &[u8]) -> Vec<ManagesieveScript> {
-        match cor.resume(Some(reply)) {
-            ManagesieveCoroutineState::Complete(Ok(scripts)) => scripts,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ManagesieveScriptList,
-        reply: &[u8],
-    ) -> ManagesieveScriptListError {
-        match cor.resume(Some(reply)) {
-            ManagesieveCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
     }
 }

@@ -6,6 +6,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ## [Unreleased]
 
+### Changed
+
+- **BREAKING**: Ported the client onto [io-free](https://github.com/pimalaya/io-free). Every coroutine is now an `async fn(io, handle, ...)` asking network requests of a vocabulary a host answers, in place of `ManagesieveCoroutine::resume(Option<&[u8]>)` with the `WantsRead` and `WantsWrite` yields. `ManagesieveFooBar::new(..)` becomes `managesieve_foo_bar(io, handle, ..)` (`ManagesieveScriptGet` is `managesieve_script_get`, `ManagesieveStartTls` is `managesieve_start_tls`, `ManagesieveAuthenticate` is `managesieve_authenticate`, and so on); commands, errors, options and outputs keep their names. `coroutine::Managesieve` is the vocabulary of the commands, `ManagesieveIo` and `ManagesieveSessionIo` the bounds a host's own vocabulary meets. `ManagesieveCoroutine`, `ManagesieveCoroutineState`, the old `ManagesieveYield` enum and the `managesieve_try!` macro are gone.
+- **BREAKING**: `send::ManagesieveCommandSend` and `ManagesieveResponseRead` became `send::managesieve_send` and `managesieve_response_read`, returning the `ManagesieveResponse` itself: `ManagesieveResponseReadOk` and its `trailing` bytes are gone. Responses are framed in the host's read buffer: the bytes past a response stay there for the next exchange, and the whole lines read before a command is written answer nothing and are skipped, but for a BYE. A response reaching `MAX_RESPONSE` bytes unended now fails at once (`ResponseTooLarge`), where it failed one byte later.
+- **BREAKING**: `ManagesieveCommandSendError` gains `Net`, the host's failure of a network request; it and the command errors no longer derive `Eq` nor `PartialEq`, `NetError` having neither.
+- **BREAKING**: `ManagesieveAuthenticateError::Completed` is gone: a coroutine is a future, consumed once complete.
+- **BREAKING**: The session opener is `session::managesieve_session_open`, running `managesieve_session_connect` then `managesieve_session_start` on the handle it gave; `ManagesieveSessionOpen` and `ManagesieveSessionOpenYield` are gone. `ManagesieveSessionOpenOptions` gains `alpn` and `profile`, STARTTLS over a local socket fails with `StartTlsOverUnix` (it was `StartTlsOverTls`), and a host failure is `ManagesieveSessionOpenError::Net`.
+- **BREAKING**: The std client runs on pimalaya-stream's `NetHost`: `ManagesieveClientStd::new(stream)`, `set_stream`, the public `stream` field and the `ManagesieveStream` trait are gone, a client is built by `ManagesieveClientStd::connect`. `ManagesieveClient::run` and `ManagesieveClientAsync::run` take the coroutine future; the commands run on `handle()`, `client::HANDLE` by default.
+- **BREAKING**: Removed the `rustls-ring`, `rustls-aws`, `native-tls` and `vendored` features, the `anyhow` dependency and `ManagesieveClientError::Tls` and `Io`: an application picks its TLS provider on pimalaya-stream. `std` now pulls `url`, pimalaya-stream with `net` and `rand`, and joins the defaults (`["client", "scram", "std"]`). Without a provider, a TLS connect or upgrade fails at run time.
+
+### Added
+
+- `ManagesieveClientStdConnectOptions::read_timeout`, 60 s by default (`client::MANAGESIEVE_READ_TIMEOUT`): a command against a silent server fails rather than blocking.
+- `ManagesieveClientError::AlpnConflict`, when the ALPN protocols of the TLS options and of the session options differ; the session asks those of the TLS options when it names none.
+
 ## [0.6.0] - 2026-11-21
 
 ### Changed

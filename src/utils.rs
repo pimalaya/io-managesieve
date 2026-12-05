@@ -361,11 +361,11 @@ mod tests {
         );
     }
 
+    /// RFC 5804 section 2.7 lists a literal script name followed by the
+    /// ACTIVE atom, which is the case that makes a logical line span two
+    /// physical ones.
     #[test]
     fn resumes_a_line_after_a_literal() {
-        // NOTE: RFC 5804 section 2.7 lists a literal script name
-        // followed by the ACTIVE atom, which is the case that makes a
-        // logical line span two physical ones.
         let buf = b"{15}\r\nvacation script ACTIVE\r\n";
         let (tokens, consumed) = scan_line(buf).unwrap().unwrap();
 
@@ -379,10 +379,10 @@ mod tests {
         );
     }
 
+    /// The TAG response code of RFC 5804 section 2.13, whose string may
+    /// be a literal sitting between the parentheses.
     #[test]
     fn scans_a_response_code_holding_a_literal() {
-        // NOTE: the TAG response code of RFC 5804 section 2.13, whose
-        // string may be a literal sitting between the parentheses.
         let buf = b"OK (TAG {16}\r\nSTARTTLS-SYNC-42) \"Done\"\r\n";
         let (tokens, consumed) = scan_line(buf).unwrap().unwrap();
 

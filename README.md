@@ -6,8 +6,8 @@ Sieve is the language a mail server runs to file, forward and answer incoming ma
 
 This library is composed of 2 feature-gated layers:
 
-- Low-level **I/O-free** coroutines: no_std-compatible state machines containing the whole ManageSieve logic, usable anywhere
-- High-level **std client**: a blocking client wrapping a stream you opened yourself, or opening TCP, TLS and the whole session for you
+- Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free): no_std-compatible `async fn` containing the whole ManageSieve logic, run by any host with a pump
+- High-level **std client**: a blocking client on pimalaya-stream's network host, opening TCP, TLS and the whole session for you
 
 ## Table of contents
 
@@ -23,19 +23,16 @@ This library is composed of 2 feature-gated layers:
 
 ## Features
 
-- **I/O-free coroutines** (requires `client` feature, enabled by default): no_std state machines with no socket and no runtime, resumable from a blocking, async or in-memory caller.
+- **I/O-free coroutines** (requires `client` feature, enabled by default): no_std `async fn` with no socket and no runtime, pumped by a blocking, async or in-memory host.
 - **Every command the protocol defines**: capabilities, STARTTLS, authentication, and the script commands to list, download, upload, check, activate, rename and delete.
 - **Every authentication mechanism**: one exchange frames them all, so PLAIN, LOGIN, SCRAM, OAUTHBEARER, XOAUTH2, ANONYMOUS, EXTERNAL and CRAM-MD5 all work, the server-first ones included.
 - **Session opening in one coroutine**: transport, greeting, TLS upgrade and authentication in order, so an async caller inherits the ordering instead of rewriting it.
 - **Cleartext credentials refused by default**: a password or a bearer token does not travel over an unencrypted connection unless the caller says so.
 - **STARTTLS injection refused**: bytes riding along with the upgrade reply end the session instead of being replayed inside it.
+- **Client traits**: `ManagesieveClient` and `ManagesieveClientAsync` carry every command over one `run` method an application implements on its own host (requires `std` feature).
 - **Response codes read, not guessed**: a missing script, a taken name, a quota and a compilation warning each arrive as themselves rather than as text to grep.
 - **Literals handled both ways**: a script, a name or an error message travels whole, newlines and quotes included, in either direction.
-- Standard, blocking client wrapping any stream you opened yourself (requires `std` feature)
-- Full standard, blocking client with **TLS** support:
-  - [Rustls](https://crates.io/crates/rustls) with ring crypto (requires `rustls-ring` feature, enabled by default)
-  - [Rustls](https://crates.io/crates/rustls) with aws crypto (requires `rustls-aws` feature)
-  - [Native TLS](https://crates.io/crates/native-tls) (requires `native-tls` feature)
+- Standard, blocking client opening the whole session from a URL, with a 60 s read deadline by default (requires `std` feature, enabled by default). The crate picks no TLS provider: the application enables one on [pimalaya-stream](https://github.com/pimalaya/stream) (`rustls-ring`, `rustls-aws` or `native-tls`).
 
 > [!TIP]
 > I/O ManageSieve is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate its layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-managesieve/latest/features).

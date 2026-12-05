@@ -16,51 +16,62 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_managesieve::{
-//!     coroutine::{ManagesieveCoroutine, ManagesieveCoroutineState, ManagesieveYield},
-//!     rfc5804::noop::ManagesieveNoop,
+//!     coroutine::{Managesieve, ManagesieveOutput, ManagesieveYield},
+//!     rfc5804::noop::managesieve_noop,
 //! };
 //!
-//! // Ready stream needed (TCP-connected, greeting read)
 //! let mut stream = TcpStream::connect("localhost:4190").unwrap();
 //!
-//! let mut buf = [0u8; 4096];
-//!
-//! let mut coroutine = ManagesieveNoop::new(Some("STARTTLS-SYNC-42"));
-//! let mut arg = None;
+//! let io = Io::<Managesieve>::new();
+//! let coroutine = pin!(managesieve_noop(io, Handle(0), Some("sync-1")));
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Managesieve, _, _>::new(coroutine, buffer);
 //!
 //! let tag = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ManagesieveCoroutineState::Complete(Ok(tag)) => break tag,
-//!         ManagesieveCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//!     match pump.resume() {
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ManagesieveYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ManagesieveOutput::Write(Ok(())));
+//!             }
+//!             ManagesieveYield::Read((handle, _)) => {
+//!                 let spare = answer.spare(handle).unwrap();
+//!                 let n = stream.read(spare).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("a command only reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output.unwrap(),
 //!     }
 //! };
 //!
-//! assert_eq!(tag.as_deref(), Some("STARTTLS-SYNC-42"));
+//! println!("{tag:?}");
 //! ```
-
-use core::fmt;
 
 use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
 
+use io_free::{io::Io, net::Handle};
 use log::debug;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    managesieve_try,
+    coroutine::ManagesieveIo,
     rfc5804::response::{ManagesieveCompletion, ManagesieveResponseCode},
     send::*,
     utils::string,
@@ -92,7 +103,7 @@ impl From<ManagesieveNoopCommand> for Vec<u8> {
 }
 
 /// Failure causes during the ManageSieve NOOP exchange.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum ManagesieveNoopError {
     /// The server refused the command, which for a NOOP means it does
     /// not know it.
@@ -103,116 +114,73 @@ pub enum ManagesieveNoopError {
     Send(#[from] ManagesieveCommandSendError),
 }
 
-/// I/O-free ManageSieve NOOP coroutine.
-pub struct ManagesieveNoop {
-    state: State,
-}
+/// Sends `NOOP`, asking the server to echo `tag` back when given, and
+/// returns the tag the server echoed.
+pub async fn managesieve_noop<V: ManagesieveIo>(
+    io: Io<V>,
+    handle: Handle,
+    tag: Option<&str>,
+) -> Result<Option<String>, ManagesieveNoopError> {
+    let cmd = ManagesieveNoopCommand {
+        tag: tag.map(ToString::to_string),
+    };
 
-impl ManagesieveNoop {
-    /// Builds a NOOP coroutine, optionally asking the server to echo
-    /// `tag` back.
-    pub fn new(tag: Option<impl AsRef<str>>) -> Self {
-        let cmd = ManagesieveNoopCommand {
-            tag: tag.map(|tag| tag.as_ref().to_string()),
-        };
+    debug!("send noop");
+    let response = managesieve_send(io, handle, cmd).await?;
+    let response = response
+        .into_result()
+        .map_err(ManagesieveNoopError::Rejected)?;
 
-        Self {
-            state: State::Send(ManagesieveCommandSend::new(cmd)),
-        }
-    }
-}
+    let tag = match response.completion.code {
+        Some(ManagesieveResponseCode::Tag(tag)) => Some(tag),
+        _ => None,
+    };
 
-impl ManagesieveCoroutine for ManagesieveNoop {
-    type Yield = ManagesieveYield;
-    type Return = Result<Option<String>, ManagesieveNoopError>;
-
-    fn resume(
-        &mut self,
-        arg: Option<&[u8]>,
-    ) -> ManagesieveCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = managesieve_try!(send, arg);
-
-                let response = match out.response.into_result() {
-                    Ok(response) => response,
-                    Err(completion) => {
-                        let err = ManagesieveNoopError::Rejected(completion);
-                        return ManagesieveCoroutineState::Complete(Err(err));
-                    }
-                };
-
-                let tag = match response.completion.code {
-                    Some(ManagesieveResponseCode::Tag(tag)) => Some(tag),
-                    _ => None,
-                };
-
-                debug!("noop accepted");
-
-                ManagesieveCoroutineState::Complete(Ok(tag))
-            }
-        }
-    }
-}
-
-enum State {
-    Send(ManagesieveCommandSend<ManagesieveNoopCommand>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send noop"),
-        }
-    }
+    debug!("noop accepted");
+    Ok(tag)
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::{
-        string::{String, ToString},
-        vec::Vec,
+    use alloc::string::ToString;
+
+    use io_free::io::Io;
+
+    use crate::{
+        coroutine::{
+            Managesieve,
+            script::{HANDLE, Step::*, script},
+        },
+        rfc5804::noop::*,
     };
 
-    use crate::rfc5804::noop::*;
+    const IO: Io<Managesieve> = Io::new();
 
     #[test]
     fn success_returns_no_tag() {
-        let mut noop = ManagesieveNoop::new(None::<&str>);
+        let steps = [Write(b"NOOP\r\n"), Read(b"OK \"NOOP completed\"\r\n")];
+        let tag = script(managesieve_noop(IO, HANDLE, None), &steps).unwrap();
 
-        let bytes = expect_wants_write(&mut noop, None);
-        assert_eq!(bytes, b"NOOP\r\n");
-
-        expect_wants_read(&mut noop);
-        assert_eq!(
-            expect_complete_ok(&mut noop, b"OK \"NOOP completed\"\r\n"),
-            None
-        );
+        assert_eq!(tag, None);
     }
 
     #[test]
     fn a_tagged_noop_returns_the_tag_the_server_echoed() {
-        let mut noop = ManagesieveNoop::new(Some("STARTTLS-SYNC-42"));
+        let steps = [
+            Write(b"NOOP \"STARTTLS-SYNC-42\"\r\n"),
+            Read(b"OK (TAG {16}\r\nSTARTTLS-SYNC-42) \"Done\"\r\n"),
+        ];
+        let noop = managesieve_noop(IO, HANDLE, Some("STARTTLS-SYNC-42"));
+        let tag = script(noop, &steps).unwrap();
 
-        let bytes = expect_wants_write(&mut noop, None);
-        assert_eq!(bytes, b"NOOP \"STARTTLS-SYNC-42\"\r\n");
-
-        expect_wants_read(&mut noop);
-
-        let reply = b"OK (TAG {16}\r\nSTARTTLS-SYNC-42) \"Done\"\r\n";
-        assert_eq!(
-            expect_complete_ok(&mut noop, reply).unwrap(),
-            "STARTTLS-SYNC-42"
-        );
+        assert_eq!(tag.unwrap(), "STARTTLS-SYNC-42");
     }
 
     #[test]
     fn rejected_returns_rejected_error() {
-        let mut noop = ManagesieveNoop::new(None::<&str>);
-        expect_wants_write(&mut noop, None);
-        expect_wants_read(&mut noop);
+        let steps = [Write(b"NOOP\r\n"), Read(b"NO \"Unknown command\"\r\n")];
+        let err = script(managesieve_noop(IO, HANDLE, None), &steps).unwrap_err();
 
-        let err = expect_complete_err(&mut noop, b"NO \"Unknown command\"\r\n");
         let ManagesieveNoopError::Rejected(completion) = err else {
             panic!("expected Rejected, got {err:?}");
         };
@@ -222,42 +190,12 @@ mod tests {
 
     #[test]
     fn eof_returns_eof_error() {
-        let mut noop = ManagesieveNoop::new(None::<&str>);
-        expect_wants_write(&mut noop, None);
-        expect_wants_read(&mut noop);
+        let steps = [Write(b"NOOP\r\n"), Read(b"")];
+        let err = script(managesieve_noop(IO, HANDLE, None), &steps).unwrap_err();
 
-        let err = expect_complete_err(&mut noop, b"");
         assert!(matches!(
             err,
             ManagesieveNoopError::Send(ManagesieveCommandSendError::Eof)
         ));
-    }
-
-    fn expect_wants_write(cor: &mut ManagesieveNoop, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ManagesieveNoop) {
-        match cor.resume(None) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut ManagesieveNoop, reply: &[u8]) -> Option<String> {
-        match cor.resume(Some(reply)) {
-            ManagesieveCoroutineState::Complete(Ok(tag)) => tag,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(cor: &mut ManagesieveNoop, reply: &[u8]) -> ManagesieveNoopError {
-        match cor.resume(Some(reply)) {
-            ManagesieveCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
     }
 }

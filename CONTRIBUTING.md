@@ -29,7 +29,7 @@ The response parser is one pass rather than `is_complete` then `parse`. Finding 
 
 ## Feature matrix
 
-`client` gates the std-blocking client, the blessed std-gating. Each TLS feature implies it, selects the pimalaya-stream provider, and pulls `anyhow`, `url` and `rand`, the last for the SCRAM client nonce `connect` draws when the caller gave none.
+`client` gates the coroutines on io-free, the blessed exception. `std` gates the client traits and the std-blocking client on pimalaya-stream's `NetHost`, and pulls `url` and `rand`, the last for the SCRAM client nonce `connect` draws when the caller gave none. No feature picks a TLS provider: the application enables one on pimalaya-stream.
 
 `scram` pulls the crypto crates the SCRAM exchange needs and no randomness: the coroutines take the nonce with the credentials, so the coroutines with `scram` build without `rand` and without std. It enables both io-sasl SCRAM features rather than one: RFC 5804 section 2.1 tells client implementations to implement SCRAM-SHA-1, so a default build carrying only the SHA-2 profiles would not conform.
 
@@ -38,15 +38,15 @@ The response parser is one pass rather than `is_complete` then `parse`. Finding 
 Build the shapes that differ:
 
 ```sh
-cargo build --no-default-features             # the coroutines alone, no_std
-cargo build --no-default-features -F client   # the client over a caller-owned stream
-cargo build                                   # the full client, rustls and SCRAM
+cargo build --no-default-features             # the response vocabulary alone, no_std
+cargo build --no-default-features -F client   # the coroutines, no_std
+cargo build                                   # the std client and SCRAM
 cargo build --all-features                    # the legacy mechanism too
 ```
 
 ## Tests
 
-Three layers. The unit tests next to each coroutine feed it bytes and pin what it puts on the wire and what it makes of the reply, in the shape io-imap's auth coroutines set: a success, a rejection, an EOF, plus whatever that command gets wrong on its own. The lexer and the response parser carry their own, since every command rests on them and the cases that matter there (a literal resuming a line, a response code holding one, a name that cannot be quoted) never show up in a command test. tests/exchange.rs drives the public client against a scripted server over a real socket, asserting the exact bytes each command sends, so the framing, the serialisers, the parser and the pump have to agree; it also replays the SCRAM-SHA-256 exchange published in RFC 7677 section 3 and checks that a server answering OK without a server-final is refused. tests/mechanisms.rs sweeps every mechanism the build enables and asserts each goes out under the name it is registered with, which is the one mistake a dozen near-identical dispatch arms actually make. tests/drip.rs feeds the readers a response a byte at a time under a counting allocator and asserts that what they allocate follows the size of the response rather than the number of reads, which is how a reader starting over at each read shows without a clock.
+Three layers. The unit tests next to each coroutine run it on the scripted host of src/coroutine/script.rs, which checks each write byte for byte and answers each read with canned bytes, and pin what it puts on the wire and what it makes of the reply, in the shape io-imap's auth coroutines set: a success, a rejection, an EOF, plus whatever that command gets wrong on its own. The lexer and the response parser carry their own, since every command rests on them and the cases that matter there (a literal resuming a line, a response code holding one, a name that cannot be quoted) never show up in a command test. tests/exchange.rs drives the public client against a scripted server over a real socket, asserting the exact bytes each command sends, so the framing, the serialisers, the parser and the pump have to agree; it also replays the SCRAM-SHA-256 exchange published in RFC 7677 section 3 and checks that a server answering OK without a server-final is refused. tests/mechanisms.rs sweeps every mechanism the build enables and asserts each goes out under the name it is registered with, which is the one mistake a dozen near-identical dispatch arms actually make. tests/drip.rs feeds the readers a response a byte at a time under a counting allocator and asserts that what they allocate follows the size of the response rather than the number of reads, which is how a reader starting over at each read shows without a clock.
 
 The example opening each module is a fourth layer, thin but load-bearing: it is the pump loop a consumer copies, and it runs as a doctest.
 
@@ -66,7 +66,7 @@ cargo tarpaulin --all-features --skip-clean --out Stdout
 
 Never twist the code to move the number. Code no test can reach is either dead, and goes, or is worth a test that means something on its own.
 
-The number to expect is 89.37%, which is what both the default ptrace engine and the `--engine llvm` one CI uses report, so a figure from either is comparable. The gap is almost entirely the `Display` impl of a `State` enum. A coroutine logs a state change with `debug!("{}", self.state)`, which a test run with no logger installed never formats, and a single-state coroutine never changes state at all, so the impl of the reference template is dead in both directions. Those, the `Default` impls delegating to `new`, and the TLS arms of client/connect.rs, which need a TLS server to reach, are what the run counts short. A drop below that figure should be treated as untested code until a mutation shows otherwise.
+The number to expect is 94.26% (837 of 888 lines, `--engine llvm`, all features, 2026-12-05, after the move to io-free removed the `State` enums whose `Display` impls the old 89.37% counted short). What a run counts short is mostly the std client: its TLS arms, the SCRAM nonce drawing of client/connect.rs and its host failures, which need a TLS server or a failing socket to reach. A drop below that figure should be treated as untested code until a mutation shows otherwise.
 
 tarpaulin.toml keeps the examples and the fuzz targets out of the measured surface: the first need a live server, the second are a separate cargo package the coverage run never builds.
 

@@ -1,0 +1,154 @@
+//! A scripted host for tests: each request the coroutine asks must be
+//! the next step of the script, writes checked byte for byte, reads
+//! answered with canned bytes.
+//!
+//! A canned read larger than the free space of the buffer is handed over
+//! in as many reads as it takes, the rest answering the next reads.
+
+use core::{future::Future, pin::pin};
+
+use alloc::{format, string::String, vec::Vec};
+
+use io_free::{
+    buffer::{HostBuffers, ReadBuffer},
+    net::{
+        Handle, NetConnect, NetConnectTo, NetEndpoint, NetError, NetProfile, NetRead,
+        NetTlsUpgrade, NetWrite,
+    },
+    pump::{Pump, PumpState},
+};
+
+use crate::coroutine::{Managesieve, ManagesieveOutput, ManagesieveYield};
+
+/// The handle every scripted connection gets.
+pub(crate) const HANDLE: Handle = Handle(0);
+
+/// One request the coroutine must ask, and how the host answers it.
+#[derive(Clone, Debug)]
+pub(crate) enum Step<'a> {
+    /// The coroutine writes exactly these bytes in one request.
+    Write(&'a [u8]),
+    /// The coroutine reads; the host hands these bytes, none meaning
+    /// EOF.
+    Read(&'a [u8]),
+    /// The coroutine connects to this endpoint with the default profile;
+    /// the host replies with [`HANDLE`].
+    Connect(NetEndpoint),
+    /// The coroutine connects to this endpoint with this profile; the
+    /// host replies with [`HANDLE`].
+    ConnectWith(NetEndpoint, NetProfile),
+    /// The coroutine upgrades its stream to TLS, naming this certificate
+    /// host and offering these ALPN protocols.
+    TlsUpgrade(&'a str, &'a [&'a str]),
+    /// The coroutine asks a read, a write, a connect or an upgrade; the
+    /// host fails it with this error.
+    Fail(NetError),
+}
+
+/// What a scripted run gave.
+#[derive(Debug)]
+pub(crate) struct Run<T> {
+    /// The output of the coroutine.
+    pub output: T,
+    /// The bytes read and left unread.
+    pub unread: Vec<u8>,
+}
+
+/// Runs `coroutine` against `steps`, then checks every step was asked.
+pub(crate) fn script<F: Future>(coroutine: F, steps: &[Step<'_>]) -> F::Output {
+    run(coroutine, steps).output
+}
+
+/// Runs `coroutine` against `steps`, then checks every step was asked,
+/// telling the bytes left unread.
+pub(crate) fn run<F: Future>(coroutine: F, steps: &[Step<'_>]) -> Run<F::Output> {
+    let coroutine = pin!(coroutine);
+    let mut buffer = ReadBuffer::new(256 * 1024, 64 * 1024 * 1024);
+    let mut pump = Pump::<Managesieve, _, _>::new(coroutine, &mut buffer);
+    let mut steps = steps.iter().cloned();
+    let mut carry: Option<&[u8]> = None;
+
+    let output = loop {
+        let (ask, mut answer) = match pump.resume() {
+            PumpState::Yielded { request, answer } => (request, answer),
+            PumpState::Complete(output) => break output,
+        };
+
+        let step = carry.take().map(Step::Read).or_else(|| steps.next());
+
+        match (ask, step) {
+            (ManagesieveYield::Write(_), Some(Step::Fail(err))) => answer.fail::<NetWrite>(err),
+            (ManagesieveYield::Read(_), Some(Step::Fail(err))) => answer.fail::<NetRead>(err),
+            (ManagesieveYield::Connect(_), Some(Step::Fail(err))) => answer.fail::<NetConnect>(err),
+            (ManagesieveYield::TlsUpgrade(_), Some(Step::Fail(err))) => {
+                answer.fail::<NetTlsUpgrade>(err)
+            }
+            (ManagesieveYield::Write((_, written)), Some(Step::Write(expected))) => {
+                assert_eq!(escape(&written), escape(expected), "unexpected write");
+                answer.reply(ManagesieveOutput::Write(Ok(())));
+            }
+            (ManagesieveYield::Read((handle, _)), Some(Step::Read(bytes))) => {
+                let spare = answer.spare(handle).expect("read buffer full");
+                let n = bytes.len().min(spare.len());
+                spare[..n].copy_from_slice(&bytes[..n]);
+
+                if n < bytes.len() {
+                    carry = Some(&bytes[n..]);
+                }
+
+                answer.filled(handle, n);
+            }
+            (
+                ManagesieveYield::Connect(NetConnectTo { endpoint, profile }),
+                Some(Step::ConnectWith(expected, expected_profile)),
+            ) => {
+                assert_eq!(endpoint, expected, "unexpected endpoint");
+                assert_eq!(profile, expected_profile, "unexpected profile");
+                answer.reply(ManagesieveOutput::Connect(Ok(HANDLE)));
+            }
+            (
+                ManagesieveYield::Connect(NetConnectTo { endpoint, profile }),
+                Some(Step::Connect(expected)),
+            ) => {
+                assert_eq!(profile, NetProfile::default(), "unexpected profile");
+                assert_eq!(endpoint, expected, "unexpected endpoint");
+                answer.reply(ManagesieveOutput::Connect(Ok(HANDLE)));
+            }
+            (
+                ManagesieveYield::TlsUpgrade((_, host, alpn)),
+                Some(Step::TlsUpgrade(name, offered)),
+            ) => {
+                assert_eq!(host, name, "unexpected certificate host");
+                assert_eq!(alpn, offered, "unexpected ALPN protocols");
+                answer.reply(ManagesieveOutput::TlsUpgrade(Ok(())));
+            }
+            (ask, step) => panic!("expected {step:?}, got {}", describe(ask)),
+        }
+    };
+
+    drop(pump);
+
+    let carried = carry.map_or(0, <[u8]>::len);
+    assert_eq!(0, carried, "canned bytes never read");
+    let left: Vec<_> = steps.collect();
+    assert!(left.is_empty(), "steps never asked: {left:?}");
+
+    let unread = buffer.view(HANDLE).data().to_vec();
+
+    Run { output, unread }
+}
+
+fn describe(ask: ManagesieveYield) -> String {
+    match ask {
+        ManagesieveYield::Write((_, bytes)) => format!("Write({:?})", escape(&bytes)),
+        ManagesieveYield::Read(_) => String::from("Read"),
+        ManagesieveYield::Connect(connect) => format!("Connect({connect:?})"),
+        ManagesieveYield::TlsUpgrade((_, host, alpn)) => {
+            format!("TlsUpgrade({host:?}, {alpn:?})")
+        }
+    }
+}
+
+fn escape(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}

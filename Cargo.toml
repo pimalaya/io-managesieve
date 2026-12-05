@@ -17,16 +17,12 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
-default = ["client", "rustls-ring", "scram"]
-client = ["dep:base64", "dep:io-sasl", "dep:log", "dep:secrecy", "io-sasl/client"]
-std = ["client"]
+default = ["client", "scram", "std"]
+client = ["dep:base64", "dep:io-free", "dep:io-sasl", "dep:log", "dep:secrecy", "io-sasl/client"]
+std = ["client", "url", "dep:pimalaya-stream", "pimalaya-stream/net", "dep:rand"]
 scram = ["client", "io-sasl/scram", "io-sasl/scram-sha-1"]
 cram-md5 = ["client", "io-sasl/cram-md5"]
 url = ["dep:url"]
-rustls-ring = ["std", "url", "pimalaya-stream/rustls-ring", "dep:anyhow", "dep:rand"]
-rustls-aws = ["std", "url", "pimalaya-stream/rustls-aws", "dep:anyhow", "dep:rand"]
-native-tls = ["std", "url", "pimalaya-stream/native-tls", "dep:anyhow", "dep:rand"]
-vendored = ["pimalaya-stream?/vendored"]
 
 [[example]]
 name = "std_coroutine"
@@ -41,7 +37,7 @@ required-features = ["std"]
 [[example]]
 name = "std_client_full"
 path = "examples/std_client_full.rs"
-required-features = ["rustls-ring"]
+required-features = ["std"]
 
 [[example]]
 name = "tokio_session"
@@ -50,12 +46,14 @@ required-features = ["client", "url"]
 
 [dev-dependencies]
 env_logger = "0.11"
+io-free = { version = "0.1", default-features = false }
+pimalaya-stream = { version = "0.4", default-features = false, features = ["net", "rustls-ring"] }
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread"] }
 url = "2"
 
 [dependencies]
-anyhow = { version = "1", optional = true }
 base64 = { version = "0.23", default-features = false, features = ["alloc"], optional = true }
+io-free = { version = "0.1", default-features = false, optional = true }
 io-sasl = { version = "0.3", default-features = false, optional = true }
 log = { version = "0.4", default-features = false, optional = true }
 pimalaya-stream = { version = "0.4", default-features = false, optional = true }
@@ -63,3 +61,7 @@ rand = { version = "0.10", default-features = false, features = ["thread_rng"], 
 secrecy = { version = "0.10", default-features = false, optional = true }
 thiserror = { version = "2", default-features = false }
 url = { version = "2.2", default-features = false, optional = true }
+
+[patch.crates-io]
+io-free = { git = "https://github.com/pimalaya/io-free", branch = "coroutine-v2" }
+pimalaya-stream = { git = "https://github.com/pimalaya/stream", branch = "coroutine-v2" }

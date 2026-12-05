@@ -14,48 +14,61 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_managesieve::{
-//!     coroutine::{ManagesieveCoroutine, ManagesieveCoroutineState, ManagesieveYield},
-//!     rfc5804::deletescript::ManagesieveScriptDelete,
+//!     coroutine::{Managesieve, ManagesieveOutput, ManagesieveYield},
+//!     rfc5804::deletescript::managesieve_script_delete,
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, authenticated)
 //! let mut stream = TcpStream::connect("localhost:4190").unwrap();
 //!
-//! let mut buf = [0u8; 4096];
+//! let io = Io::<Managesieve>::new();
+//! let delete = managesieve_script_delete(io, Handle(0), "vacation");
+//! let coroutine = pin!(delete);
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Managesieve, _, _>::new(coroutine, buffer);
 //!
-//! let mut coroutine = ManagesieveScriptDelete::new("summer");
-//! let mut arg = None;
-//!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ManagesieveCoroutineState::Complete(Ok(())) => break,
-//!         ManagesieveCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let () = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ManagesieveYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ManagesieveOutput::Write(Ok(())));
+//!             }
+//!             ManagesieveYield::Read((handle, _)) => {
+//!                 let spare = answer.spare(handle).unwrap();
+//!                 let n = stream.read(spare).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("a command only reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output.unwrap(),
 //!     }
-//! }
+//! };
 //! ```
-
-use core::fmt;
 
 use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
 
+use io_free::{io::Io, net::Handle};
 use log::debug;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*, managesieve_try, rfc5804::response::ManagesieveCompletion, send::*, utils::string,
+    coroutine::ManagesieveIo, rfc5804::response::ManagesieveCompletion, send::*, utils::string,
 };
 
 /// The DELETESCRIPT command ([RFC 5804 section 2.10]).
@@ -78,7 +91,7 @@ impl From<ManagesieveScriptDeleteCommand> for Vec<u8> {
 }
 
 /// Failure causes during the ManageSieve DELETESCRIPT exchange.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum ManagesieveScriptDeleteError {
     /// The server refused the deletion, ACTIVE and NONEXISTENT being
     /// the codes to expect.
@@ -89,89 +102,55 @@ pub enum ManagesieveScriptDeleteError {
     Send(#[from] ManagesieveCommandSendError),
 }
 
-/// I/O-free ManageSieve DELETESCRIPT coroutine.
-pub struct ManagesieveScriptDelete {
-    state: State,
-}
+/// Sends `DELETESCRIPT`, removing the script called `name`, and reads its
+/// OK.
+pub async fn managesieve_script_delete<V: ManagesieveIo>(
+    io: Io<V>,
+    handle: Handle,
+    name: &str,
+) -> Result<(), ManagesieveScriptDeleteError> {
+    let cmd = ManagesieveScriptDeleteCommand {
+        name: name.to_string(),
+    };
 
-impl ManagesieveScriptDelete {
-    /// Builds a DELETESCRIPT coroutine removing the script called
-    /// `name`.
-    pub fn new(name: impl AsRef<str>) -> Self {
-        let cmd = ManagesieveScriptDeleteCommand {
-            name: name.as_ref().to_string(),
-        };
+    debug!("send deletescript");
+    let response = managesieve_send(io, handle, cmd).await?;
+    response
+        .into_result()
+        .map_err(ManagesieveScriptDeleteError::Rejected)?;
 
-        Self {
-            state: State::Send(ManagesieveCommandSend::new(cmd)),
-        }
-    }
-}
-
-impl ManagesieveCoroutine for ManagesieveScriptDelete {
-    type Yield = ManagesieveYield;
-    type Return = Result<(), ManagesieveScriptDeleteError>;
-
-    fn resume(
-        &mut self,
-        arg: Option<&[u8]>,
-    ) -> ManagesieveCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = managesieve_try!(send, arg);
-
-                match out.response.into_result() {
-                    Ok(_) => {
-                        debug!("script deleted");
-                        ManagesieveCoroutineState::Complete(Ok(()))
-                    }
-                    Err(completion) => {
-                        let err = ManagesieveScriptDeleteError::Rejected(completion);
-                        ManagesieveCoroutineState::Complete(Err(err))
-                    }
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(ManagesieveCommandSend<ManagesieveScriptDeleteCommand>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send deletescript"),
-        }
-    }
+    debug!("script deleted");
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
+    use io_free::io::Io;
 
-    use crate::rfc5804::{deletescript::*, response::ManagesieveResponseCode};
+    use crate::{
+        coroutine::{
+            Managesieve,
+            script::{HANDLE, Step::*, script},
+        },
+        rfc5804::{deletescript::*, response::ManagesieveResponseCode},
+    };
+
+    const IO: Io<Managesieve> = Io::new();
 
     #[test]
     fn success_returns_ok() {
-        let mut delete = ManagesieveScriptDelete::new("foo");
-
-        let bytes = expect_wants_write(&mut delete, None);
-        assert_eq!(bytes, b"DELETESCRIPT \"foo\"\r\n");
-
-        expect_wants_read(&mut delete);
-        expect_complete_ok(&mut delete, b"OK\r\n");
+        let steps = [Write(b"DELETESCRIPT \"foo\"\r\n"), Read(b"OK\r\n")];
+        script(managesieve_script_delete(IO, HANDLE, "foo"), &steps).unwrap();
     }
 
     #[test]
     fn deleting_the_active_script_returns_rejected_error() {
-        let mut delete = ManagesieveScriptDelete::new("baz");
-        expect_wants_write(&mut delete, None);
-        expect_wants_read(&mut delete);
+        let steps = [
+            Write(b"DELETESCRIPT \"baz\"\r\n"),
+            Read(b"NO (ACTIVE) \"You may not delete an active script\"\r\n"),
+        ];
+        let err = script(managesieve_script_delete(IO, HANDLE, "baz"), &steps).unwrap_err();
 
-        let reply = b"NO (ACTIVE) \"You may not delete an active script\"\r\n";
-        let err = expect_complete_err(&mut delete, reply);
         let ManagesieveScriptDeleteError::Rejected(completion) = err else {
             panic!("expected Rejected, got {err:?}");
         };
@@ -181,45 +160,12 @@ mod tests {
 
     #[test]
     fn eof_returns_eof_error() {
-        let mut delete = ManagesieveScriptDelete::new("foo");
-        expect_wants_write(&mut delete, None);
-        expect_wants_read(&mut delete);
+        let steps = [Write(b"DELETESCRIPT \"foo\"\r\n"), Read(b"")];
+        let err = script(managesieve_script_delete(IO, HANDLE, "foo"), &steps).unwrap_err();
 
-        let err = expect_complete_err(&mut delete, b"");
         assert!(matches!(
             err,
             ManagesieveScriptDeleteError::Send(ManagesieveCommandSendError::Eof)
         ));
-    }
-
-    fn expect_wants_write(cor: &mut ManagesieveScriptDelete, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ManagesieveScriptDelete) {
-        match cor.resume(None) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut ManagesieveScriptDelete, reply: &[u8]) {
-        match cor.resume(Some(reply)) {
-            ManagesieveCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ManagesieveScriptDelete,
-        reply: &[u8],
-    ) -> ManagesieveScriptDeleteError {
-        match cor.resume(Some(reply)) {
-            ManagesieveCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
     }
 }

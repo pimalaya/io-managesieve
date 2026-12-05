@@ -14,48 +14,61 @@
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     net::Handle,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_managesieve::{
-//!     coroutine::{ManagesieveCoroutine, ManagesieveCoroutineState, ManagesieveYield},
-//!     rfc5804::setactive::ManagesieveScriptActivate,
+//!     coroutine::{Managesieve, ManagesieveOutput, ManagesieveYield},
+//!     rfc5804::setactive::managesieve_script_activate,
 //! };
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, authenticated)
 //! let mut stream = TcpStream::connect("localhost:4190").unwrap();
 //!
-//! let mut buf = [0u8; 4096];
+//! let io = Io::<Managesieve>::new();
+//! let activate = managesieve_script_activate(io, Handle(0), Some("vacation"));
+//! let coroutine = pin!(activate);
+//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let mut pump = Pump::<Managesieve, _, _>::new(coroutine, buffer);
 //!
-//! let mut coroutine = ManagesieveScriptActivate::new(Some("vacation"));
-//! let mut arg = None;
-//!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ManagesieveCoroutineState::Complete(Ok(())) => break,
-//!         ManagesieveCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let () = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ManagesieveYield::Write((_, bytes)) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 answer.reply(ManagesieveOutput::Write(Ok(())));
+//!             }
+//!             ManagesieveYield::Read((handle, _)) => {
+//!                 let spare = answer.spare(handle).unwrap();
+//!                 let n = stream.read(spare).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("a command only reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output.unwrap(),
 //!     }
-//! }
+//! };
 //! ```
-
-use core::fmt;
 
 use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
 
+use io_free::{io::Io, net::Handle};
 use log::debug;
 use thiserror::Error;
 
 use crate::{
-    coroutine::*, managesieve_try, rfc5804::response::ManagesieveCompletion, send::*, utils::string,
+    coroutine::ManagesieveIo, rfc5804::response::ManagesieveCompletion, send::*, utils::string,
 };
 
 /// The SETACTIVE command ([RFC 5804 section 2.8]).
@@ -79,7 +92,7 @@ impl From<ManagesieveScriptActivateCommand> for Vec<u8> {
 }
 
 /// Failure causes during the ManageSieve SETACTIVE exchange.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum ManagesieveScriptActivateError {
     /// The server refused the change, NONEXISTENT being the code to
     /// expect for a name that is not there.
@@ -90,100 +103,62 @@ pub enum ManagesieveScriptActivateError {
     Send(#[from] ManagesieveCommandSendError),
 }
 
-/// I/O-free ManageSieve SETACTIVE coroutine.
-pub struct ManagesieveScriptActivate {
-    state: State,
-}
+/// Sends `SETACTIVE`, activating the script called `name`, or
+/// deactivating whichever script is active when given [`None`].
+pub async fn managesieve_script_activate<V: ManagesieveIo>(
+    io: Io<V>,
+    handle: Handle,
+    name: Option<&str>,
+) -> Result<(), ManagesieveScriptActivateError> {
+    let cmd = ManagesieveScriptActivateCommand {
+        name: name.map(ToString::to_string),
+    };
 
-impl ManagesieveScriptActivate {
-    /// Builds a SETACTIVE coroutine activating `name`, or deactivating
-    /// whichever script is active when given [`None`].
-    pub fn new(name: Option<impl AsRef<str>>) -> Self {
-        let cmd = ManagesieveScriptActivateCommand {
-            name: name.map(|name| name.as_ref().to_string()),
-        };
+    debug!("send setactive");
+    let response = managesieve_send(io, handle, cmd).await?;
+    response
+        .into_result()
+        .map_err(ManagesieveScriptActivateError::Rejected)?;
 
-        Self {
-            state: State::Send(ManagesieveCommandSend::new(cmd)),
-        }
-    }
-}
-
-impl ManagesieveCoroutine for ManagesieveScriptActivate {
-    type Yield = ManagesieveYield;
-    type Return = Result<(), ManagesieveScriptActivateError>;
-
-    fn resume(
-        &mut self,
-        arg: Option<&[u8]>,
-    ) -> ManagesieveCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = managesieve_try!(send, arg);
-
-                match out.response.into_result() {
-                    Ok(_) => {
-                        debug!("active script set");
-                        ManagesieveCoroutineState::Complete(Ok(()))
-                    }
-                    Err(completion) => {
-                        let err = ManagesieveScriptActivateError::Rejected(completion);
-                        ManagesieveCoroutineState::Complete(Err(err))
-                    }
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(ManagesieveCommandSend<ManagesieveScriptActivateCommand>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send setactive"),
-        }
-    }
+    debug!("active script set");
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::vec::Vec;
+    use io_free::io::Io;
 
-    use crate::rfc5804::{response::ManagesieveResponseCode, setactive::*};
+    use crate::{
+        coroutine::{
+            Managesieve,
+            script::{HANDLE, Step::*, script},
+        },
+        rfc5804::{response::ManagesieveResponseCode, setactive::*},
+    };
+
+    const IO: Io<Managesieve> = Io::new();
 
     #[test]
     fn success_returns_ok() {
-        let mut activate = ManagesieveScriptActivate::new(Some("vacationscript"));
-
-        let bytes = expect_wants_write(&mut activate, None);
-        assert_eq!(bytes, b"SETACTIVE \"vacationscript\"\r\n");
-
-        expect_wants_read(&mut activate);
-        expect_complete_ok(&mut activate, b"OK\r\n");
+        let steps = [Write(b"SETACTIVE \"vacationscript\"\r\n"), Read(b"OK\r\n")];
+        let activate = managesieve_script_activate(IO, HANDLE, Some("vacationscript"));
+        script(activate, &steps).unwrap();
     }
 
     #[test]
     fn no_name_deactivates_through_the_empty_name() {
-        let mut activate = ManagesieveScriptActivate::new(None::<&str>);
-
-        let bytes = expect_wants_write(&mut activate, None);
-        assert_eq!(bytes, b"SETACTIVE \"\"\r\n");
-
-        expect_wants_read(&mut activate);
-        expect_complete_ok(&mut activate, b"OK\r\n");
+        let steps = [Write(b"SETACTIVE \"\"\r\n"), Read(b"OK\r\n")];
+        script(managesieve_script_activate(IO, HANDLE, None), &steps).unwrap();
     }
 
     #[test]
     fn an_unknown_name_returns_rejected_error() {
-        let mut activate = ManagesieveScriptActivate::new(Some("baz"));
-        expect_wants_write(&mut activate, None);
-        expect_wants_read(&mut activate);
+        let steps = [
+            Write(b"SETACTIVE \"baz\"\r\n"),
+            Read(b"NO (NONEXISTENT) \"There is no script by that name\"\r\n"),
+        ];
+        let err = script(managesieve_script_activate(IO, HANDLE, Some("baz")), &steps).unwrap_err();
 
-        let reply = b"NO (NONEXISTENT) \"There is no script by that name\"\r\n";
-        let err = expect_complete_err(&mut activate, reply);
         let ManagesieveScriptActivateError::Rejected(completion) = err else {
             panic!("expected Rejected, got {err:?}");
         };
@@ -193,45 +168,16 @@ mod tests {
 
     #[test]
     fn eof_returns_eof_error() {
-        let mut activate = ManagesieveScriptActivate::new(Some("main"));
-        expect_wants_write(&mut activate, None);
-        expect_wants_read(&mut activate);
+        let steps = [Write(b"SETACTIVE \"main\"\r\n"), Read(b"")];
+        let err = script(
+            managesieve_script_activate(IO, HANDLE, Some("main")),
+            &steps,
+        )
+        .unwrap_err();
 
-        let err = expect_complete_err(&mut activate, b"");
         assert!(matches!(
             err,
             ManagesieveScriptActivateError::Send(ManagesieveCommandSendError::Eof)
         ));
-    }
-
-    fn expect_wants_write(cor: &mut ManagesieveScriptActivate, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ManagesieveScriptActivate) {
-        match cor.resume(None) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut ManagesieveScriptActivate, reply: &[u8]) {
-        match cor.resume(Some(reply)) {
-            ManagesieveCoroutineState::Complete(Ok(())) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ManagesieveScriptActivate,
-        reply: &[u8],
-    ) -> ManagesieveScriptActivateError {
-        match cor.resume(Some(reply)) {
-            ManagesieveCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
     }
 }

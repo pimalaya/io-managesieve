@@ -1,62 +1,47 @@
-//! Generator-shape coroutine contract. Mirrors `core::ops::Coroutine`:
-//! `Yield` for intermediate progress, `Return` for terminal output,
-//! [`ManagesieveCoroutineState`] for both.
+//! The ManageSieve side of the coroutine core: the vocabulary the
+//! coroutines run over, and the capabilities they ask of any other.
+//!
+//! The core itself (requests, vocabularies, driver, pump, buffers,
+//! layers) lives in [io-free](io_free). Every coroutine of this crate is
+//! an `async fn` bounded by [`ManagesieveIo`] or [`ManagesieveSessionIo`],
+//! so it runs over any vocabulary holding the requests it asks:
+//! [`Managesieve`] for a host speaking ManageSieve only, or an
+//! application's own vocabulary declared with
+//! [`vocab!`](io_free::vocab!) and holding the network requests.
+//!
+//! ManageSieve has no command tags, so the coroutines ask nothing but
+//! bytes, and a connection and its TLS upgrade for the session. Each
+//! vocabulary they run over compiles a copy of them, in the crate picking
+//! it: a binary driving ManageSieve over [`Managesieve`] (as the blocking
+//! client does) and over a vocabulary of its own keeps the session on
+//! [`Managesieve`], inside a layer forwarding every request into its own
+//! vocabulary.
 
-use alloc::vec::Vec;
+#[cfg(test)]
+pub(crate) mod script;
 
-/// State yielded by a [`ManagesieveCoroutine::resume`] step.
-#[derive(Debug)]
-pub enum ManagesieveCoroutineState<Y, R> {
-    /// Intermediate yield; the caller reacts and resumes.
-    Yielded(Y),
-    /// Terminal yield; by convention `R = Result<Output, Error>`.
-    Complete(R),
-}
+use io_free::{
+    net::{NetConnect, NetRead, NetTlsUpgrade, NetWrite},
+    vocab,
+    vocab::Yields,
+};
 
-/// Standard-shape ManageSieve coroutine.
-pub trait ManagesieveCoroutine {
-    /// Per-step value.
-    type Yield;
-    /// Terminal value; by convention `Result<Output, Error>`.
-    type Return;
+/// What every ManageSieve command asks: bytes.
+pub trait ManagesieveIo: Yields<NetRead> + Yields<NetWrite> {}
 
-    /// Advances the coroutine one step. Pass `None` for the initial
-    /// call or after a [`ManagesieveYield::WantsWrite`]; `Some(data)`
-    /// after a [`ManagesieveYield::WantsRead`]; `Some(&[])` to signal
-    /// EOF.
-    fn resume(
-        &mut self,
-        arg: Option<&[u8]>,
-    ) -> ManagesieveCoroutineState<Self::Yield, Self::Return>;
-}
+impl<V: Yields<NetRead> + Yields<NetWrite>> ManagesieveIo for V {}
 
-/// Standard I/O-only Yield; every command coroutine in this crate picks
-/// it.
-///
-/// The two coroutines declaring a vocabulary of their own are the
-/// session opener, which also asks for sockets, and nothing else.
-#[derive(Debug)]
-pub enum ManagesieveYield {
-    /// The caller should read more bytes and feed them back on resume.
-    WantsRead,
-    /// The caller should write these bytes; the next resume takes
-    /// `None`.
-    WantsWrite(Vec<u8>),
-}
+/// What opening a ManageSieve session asks: a command's, plus the
+/// connection and its TLS upgrade.
+pub trait ManagesieveSessionIo: ManagesieveIo + Yields<NetConnect> + Yields<NetTlsUpgrade> {}
 
-/// Coroutine `?`: forwards `Yielded` (via `Into`), short-circuits on
-/// `Err`, evaluates to the inner `Ok` value.
-#[macro_export]
-macro_rules! managesieve_try {
-    ($coroutine:expr, $arg:expr $(,)?) => {
-        match $crate::coroutine::ManagesieveCoroutine::resume($coroutine, $arg) {
-            $crate::coroutine::ManagesieveCoroutineState::Yielded(y) => {
-                return $crate::coroutine::ManagesieveCoroutineState::Yielded(y.into());
-            }
-            $crate::coroutine::ManagesieveCoroutineState::Complete(Err(err)) => {
-                return $crate::coroutine::ManagesieveCoroutineState::Complete(Err(err.into()));
-            }
-            $crate::coroutine::ManagesieveCoroutineState::Complete(Ok(value)) => value,
-        }
-    };
+impl<V: ManagesieveIo + Yields<NetConnect> + Yields<NetTlsUpgrade>> ManagesieveSessionIo for V {}
+
+vocab! {
+    Managesieve, ManagesieveYield, ManagesieveOutput {
+        Read(NetRead),
+        Write(NetWrite),
+        Connect(NetConnect),
+        TlsUpgrade(NetTlsUpgrade),
+    }
 }
