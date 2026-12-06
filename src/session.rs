@@ -34,6 +34,7 @@
 //! };
 //! use io_managesieve::{
 //!     coroutine::{Managesieve, ManagesieveYield},
+//!     send::MAX_RESPONSE,
 //!     session::{
 //!         ManagesieveSessionOpenOptions, ManagesieveSessionTransport,
 //!         managesieve_session_open,
@@ -60,7 +61,7 @@
 //! let io = Io::<Managesieve>::new();
 //! let session = managesieve_session_open(io, &transport, Some(sasl), opts);
 //! let session = pin!(session);
-//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let buffer = ReadBuffer::new(4096, 2 * MAX_RESPONSE);
 //! let mut pump = Pump::<Managesieve, _, _>::new(session, buffer);
 //!
 //! let (handle, data) = loop {
@@ -83,7 +84,7 @@
 //! ```
 
 #[cfg(feature = "url")]
-use alloc::string::ToString;
+use alloc::{format, string::ToString};
 use alloc::{string::String, vec::Vec};
 
 use io_free::{
@@ -136,11 +137,13 @@ pub enum ManagesieveSessionOpenError {
     /// [`ManagesieveSessionOpenOptions::allow_cleartext_auth`].
     #[error("{} SASL mechanism refuses to travel over a cleartext connection", .0.as_str())]
     CleartextAuth(SaslMechanism),
-    /// The URL carries no host to connect to.
+    /// The URL carries no host to connect to; holds its scheme followed by
+    /// a colon (`sieve:`).
     #[cfg(feature = "url")]
     #[error("ManageSieve URL `{0}` has no host")]
     UrlMissingHost(String),
-    /// The URL scheme is none of sieve, sieves and unix.
+    /// The URL scheme is none of sieve, sieves and unix; holds the
+    /// scheme, host and port of the URL, then its scheme.
     #[cfg(feature = "url")]
     #[error(
         "ManageSieve URL `{0}` has unsupported scheme `{1}` (expected `sieve`, `sieves` or `unix`)"
@@ -209,7 +212,9 @@ impl ManagesieveSessionTransport {
     ///
     /// `sieve://` is plain TCP, `sieves://` is implicit TLS and
     /// `unix://` is a local socket path; both network schemes default
-    /// to port 4190, and an explicit port in the URL wins.
+    /// to port 4190, and an explicit port in the URL wins. An error shows
+    /// the scheme, host and port of the URL only, never its userinfo,
+    /// path or query, which may hold credentials.
     pub fn from_url(url: &Url) -> Result<Self, ManagesieveSessionOpenError> {
         let scheme = url.scheme();
 
@@ -222,7 +227,7 @@ impl ManagesieveSessionTransport {
             Some(Host::Ipv4(addr)) => addr.to_string(),
             Some(Host::Ipv6(addr)) => addr.to_string(),
             None => {
-                let url = String::from(url.as_str());
+                let url = url_location(url);
                 return Err(ManagesieveSessionOpenError::UrlMissingHost(url));
             }
         };
@@ -235,11 +240,24 @@ impl ManagesieveSessionTransport {
             Ok(Self::Tls { host, port })
         } else {
             let scheme = String::from(scheme);
-            let url = String::from(url.as_str());
+            let url = url_location(url);
             Err(ManagesieveSessionOpenError::UrlUnsupportedScheme(
                 url, scheme,
             ))
         }
+    }
+}
+
+/// The scheme, host and port of `url`, all an error shows of it: its
+/// userinfo, path and query may hold credentials.
+#[cfg(feature = "url")]
+fn url_location(url: &Url) -> String {
+    let scheme = url.scheme();
+
+    match (url.host_str(), url.port()) {
+        (Some(host), Some(port)) => format!("{scheme}://{host}:{port}"),
+        (Some(host), None) => format!("{scheme}://{host}"),
+        (None, _) => format!("{scheme}:"),
     }
 }
 
@@ -675,14 +693,14 @@ mod tests {
         let steps = [
             Connect(tcp_endpoint()),
             Read(b"OK\r\n"),
-            Fail(NetError::Interrupted),
+            Write(b"AUTHENTICATE \"ANONYMOUS\" \"\"\r\n"),
+            Read(b"OK\r\n"),
+            Write(b"CAPABILITY\r\n"),
+            Read(b"OK\r\n"),
         ];
-        let err = script(open(tcp(), Some(anonymous), Default::default()), &steps).unwrap_err();
 
-        assert!(
-            matches!(err, ManagesieveSessionOpenError::Authenticate(_)),
-            "ANONYMOUS discloses nothing, so the session writes: {err:?}"
-        );
+        script(open(tcp(), Some(anonymous), Default::default()), &steps)
+            .expect("ANONYMOUS discloses nothing, so the session authenticates");
     }
 
     #[test]
@@ -801,6 +819,22 @@ mod tests {
             err,
             ManagesieveSessionOpenError::UrlMissingHost(_)
         ));
+    }
+
+    #[cfg(feature = "url")]
+    #[test]
+    fn url_errors_show_scheme_host_and_port_only() {
+        let url = Url::parse("https://alice:hunter2@example.org:8443/sieve?token=abc").unwrap();
+        let err = ManagesieveSessionTransport::from_url(&url).unwrap_err();
+        assert_eq!(
+            "ManageSieve URL `https://example.org:8443` has unsupported scheme `https` \
+             (expected `sieve`, `sieves` or `unix`)",
+            err.to_string()
+        );
+
+        let url = Url::parse("sieve:alice:hunter2").unwrap();
+        let err = ManagesieveSessionTransport::from_url(&url).unwrap_err();
+        assert_eq!("ManageSieve URL `sieve:` has no host", err.to_string());
     }
 
     #[cfg(feature = "url")]

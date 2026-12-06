@@ -17,6 +17,14 @@ Everything between a bare address and an authenticated session is one composite 
 ### Requirement: URL host
 `ManagesieveSessionTransport::from_url` SHALL hand the host over as a connect call takes it: an IPv6 address without the brackets a URL writes around it, an IPv4 address and a domain as they are.
 
+### Requirement: URL errors without credentials
+An error of `ManagesieveSessionTransport::from_url` SHALL show the scheme, host and port of the URL only, never its userinfo, path or query, which may hold credentials: `UrlMissingHost` holds the scheme followed by a colon (`sieve:`), `UrlUnsupportedScheme` the scheme, host and port, then the scheme.
+
+#### Scenario: A password in a URL with the wrong scheme
+- GIVEN `https://alice:hunter2@example.org:8443/sieve?token=abc`
+- WHEN it is read as a ManageSieve URL
+- THEN the error reads ``ManageSieve URL `https://example.org:8443` has unsupported scheme `https` (expected `sieve`, `sieves` or `unix`)``
+
 ### Requirement: STARTTLS
 STARTTLS on an implicit-TLS transport (`StartTlsOverTls`) or on a local socket (`StartTlsOverUnix`) SHALL fail before a socket is opened. STARTTLS against a server not advertising it SHALL fail rather than carrying on in the clear. The capabilities read before the upgrade SHALL be discarded and re-read afterwards.
 

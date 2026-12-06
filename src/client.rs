@@ -23,9 +23,43 @@
 //! feature unification hands it to the host. Without one, a TLS connect
 //! or upgrade fails.
 //!
+//! ## STARTTLS by hand
+//!
+//! A client connected in cleartext upgrades with [`starttls`], then runs
+//! io-free's `tls_upgrade` through `run` under the same handle, then
+//! reads the capabilities again with [`greeting`], since a server sends
+//! them anew over TLS. [`connect`] does all of it when its session
+//! options ask for STARTTLS.
+//!
+//! ```rust,no_run
+//! use io_managesieve::{
+//!     client::{IO, ManagesieveClient, ManagesieveClientError},
+//!     rfc5804::capability::ManagesieveCapabilities,
+//!     session::ManagesieveSessionOpenError,
+//! };
+//!
+//! fn upgrade(
+//!     client: &mut impl ManagesieveClient,
+//!     host: &str,
+//! ) -> Result<ManagesieveCapabilities, ManagesieveClientError> {
+//!     client.starttls()?;
+//!
+//!     let handle = client.handle();
+//!     let host = String::from(host);
+//!
+//!     client.run(async move {
+//!         let upgrade = IO.tls_upgrade(handle, host, Vec::new()).await;
+//!         upgrade.map_err(ManagesieveSessionOpenError::from)
+//!     })?;
+//!
+//!     client.greeting()
+//! }
+//! ```
+//!
 //! [`NetHost`]: pimalaya_stream::net::NetHost
 //! [`connect`]: ManagesieveClientStd::connect
 //! [`greeting`]: ManagesieveClient::greeting
+//! [`starttls`]: ManagesieveClient::starttls
 //! [`capability`]: ManagesieveClient::capability
 //! [`authenticate`]: ManagesieveClient::authenticate
 //! [`managesieve_session_open`]: crate::session::managesieve_session_open
@@ -42,7 +76,7 @@ use alloc::{boxed::Box, string::String, vec::Vec};
 use io_free::{
     buffer::ReadBuffer,
     io::Io,
-    net::{Handle, NetConnect, NetConnectTo, NetRead, NetTlsUpgrade},
+    net::{Handle, NetConnect, NetConnectTo, NetError, NetRead, NetTlsUpgrade},
     pump::{Pump, PumpState},
 };
 use io_sasl::mechanism::Sasl;
@@ -56,7 +90,7 @@ use crate::{
         havespace::*, listscripts::*, logout::*, noop::*, putscript::*, raw::*, renamescript::*,
         response::ManagesieveResponse, setactive::*, starttls::*, unauthenticate::*,
     },
-    send::MAX_RESPONSE,
+    send::{MAX_RESPONSE, ManagesieveCommandSendError},
     session::*,
 };
 
@@ -137,6 +171,63 @@ pub enum ManagesieveClientError {
     /// runtime-specific socket error.
     #[error(transparent)]
     Transport(Box<dyn core::error::Error + Send + Sync>),
+    /// An earlier command lost the connection (see
+    /// [`is_connection_lost`](Self::is_connection_lost)), so this one
+    /// was refused unwritten: what is left of a response on the stream
+    /// would answer it.
+    #[error("ManageSieve connection lost: reconnect before sending a command")]
+    ConnectionLost,
+}
+
+impl ManagesieveClientError {
+    /// Whether the command left the stream out of step with the server,
+    /// so that no command may run on it again.
+    ///
+    /// ManageSieve has no tags: a response is the one following its
+    /// command. A command failing after its write may leave the rest of
+    /// its response on the stream, which would answer the next command.
+    /// That is the case of a network failure or a read deadline passed,
+    /// the end of the stream, a line that does not lex or parse, a
+    /// response past [`MAX_RESPONSE`], an AUTHENTICATE cancellation not
+    /// written or whose reply was not read whole, a challenge left
+    /// unanswered, a greeting or a STARTTLS OK carrying more bytes (the
+    /// session refused, the server waiting for a TLS handshake after
+    /// STARTTLS), a failed TLS upgrade, a failure of the implementor's
+    /// transport, and [`ConnectionLost`](Self::ConnectionLost) itself.
+    ///
+    /// A NO or a BYE read whole loses nothing, and neither does a refusal
+    /// before any write; a BYE closes the session, and the next command
+    /// fails on the end of the stream.
+    pub fn is_connection_lost(&self) -> bool {
+        use ManagesieveAuthenticateError as Auth;
+        use ManagesieveGreetingGetError as Greeting;
+        use ManagesieveSessionOpenError as Session;
+        use ManagesieveStartTlsError as StartTls;
+
+        let mut source: Option<&(dyn core::error::Error + 'static)> = Some(self);
+
+        while let Some(err) = source {
+            if err.is::<ManagesieveCommandSendError>() || err.is::<NetError>() {
+                return true;
+            }
+
+            source = err.source();
+        }
+
+        matches!(
+            self,
+            Self::ConnectionLost
+                | Self::Transport(_)
+                | Self::Greeting(Greeting::Injection)
+                | Self::StartTls(StartTls::Injection)
+                | Self::Authenticate(Auth::InvalidChallenge)
+                | Self::SessionOpen(
+                    Session::Greeting(Greeting::Injection)
+                        | Session::StartTls(StartTls::Injection)
+                        | Session::Authenticate(Auth::InvalidChallenge)
+                )
+        )
+    }
 }
 
 /// Emits the [`ManagesieveClient`] and [`ManagesieveClientAsync`]
@@ -180,10 +271,20 @@ macro_rules! managesieve_client_commands {
         /// compiles and panics at its first resume. The commands below run
         /// over [`Managesieve`] only.
         ///
+        /// ManageSieve has no tags, so a command failing after its write
+        /// can leave the rest of its response on the stream, where it would
+        /// answer the next command. An implementation of [`run`] on its own
+        /// host must do what [`ManagesieveClientStd`] does: once a command
+        /// failed with an error whose [`is_connection_lost`] is true, refuse
+        /// every command on that stream, with
+        /// [`ManagesieveClientError::ConnectionLost`], until it is
+        /// reconnected.
+        ///
         /// The trait is not dyn-compatible, because [`run`] is generic.
         ///
         /// [`run`]: Self::run
         /// [`handle`]: Self::handle
+        /// [`is_connection_lost`]: ManagesieveClientError::is_connection_lost
         pub trait ManagesieveClient {
             /// Runs a coroutine to completion, answering its read and
             /// write requests against the transport.
@@ -220,6 +321,9 @@ macro_rules! managesieve_client_commands {
         /// such bound: a blocking call returns a value, and requiring
         /// `Send` there would exclude a client built on a thread-affine
         /// handle.
+        ///
+        /// An implementation of [`run`] refuses every command once one lost
+        /// the connection, as [`ManagesieveClient`] says.
         ///
         /// [`run`]: Self::run
         pub trait ManagesieveClientAsync: Send {
@@ -279,9 +383,15 @@ managesieve_client_commands! {
 
     /// `STARTTLS` (RFC 5804 §2.2).
     ///
-    /// On success the caller upgrades the stream to TLS and calls
-    /// [`greeting`](Self::greeting) again, since the server re-issues
-    /// its capabilities and the cleartext ones are not to be trusted.
+    /// On success the caller upgrades the stream to TLS under the same
+    /// handle, running io-free's `tls_upgrade` through
+    /// [`run`](Self::run), then calls [`greeting`](Self::greeting) again:
+    /// the server re-issues its capabilities over TLS, and the cleartext
+    /// ones are not to be trusted. [`ManagesieveClientStd::connect`] does
+    /// all of it when its session options ask for STARTTLS. Bytes the
+    /// server sent past its OK fail the command with
+    /// [`ManagesieveStartTlsError::Injection`]: the upgrade must not
+    /// happen. The module documentation shows the upgrade.
     fn starttls() -> () {
         managesieve_start_tls(IO, handle)
     }
@@ -369,6 +479,10 @@ managesieve_client_commands! {
 
 /// How long a read of [`ManagesieveClientStd`] waits for the server, by
 /// default: 60 s, what the streams of pimalaya-stream waited before.
+///
+/// It bounds the connect, the TLS handshake of a connect or an upgrade,
+/// and each write to a server not reading as well, as the connect and
+/// write timeouts of pimalaya-stream's [`NetHost`].
 pub const MANAGESIEVE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The capacity the read buffer of [`ManagesieveClientStd`] starts with.
@@ -397,11 +511,19 @@ pub use crate::session::{default_alpn, default_port};
 /// unread reach the next command, and a TLS upgrade asked while any is
 /// unread is refused before the host sees it: plaintext never passes for
 /// bytes read over TLS.
+///
+/// Once a command failed with an error whose
+/// [`is_connection_lost`](ManagesieveClientError::is_connection_lost) is
+/// true, every command is refused unwritten with
+/// [`ManagesieveClientError::ConnectionLost`]: what is left of a response
+/// on the stream would answer it. A new client from
+/// [`connect`](Self::connect) reconnects.
 pub struct ManagesieveClientStd {
     host: NetHost,
     handle: Handle,
     buffer: ReadBuffer,
     read_timeout: Option<Duration>,
+    lost: bool,
 }
 
 impl ManagesieveClient for ManagesieveClientStd {
@@ -410,8 +532,21 @@ impl ManagesieveClient for ManagesieveClientStd {
         F: Future<Output = Result<T, E>>,
         ManagesieveClientError: From<E>,
     {
+        if self.lost {
+            return Err(ManagesieveClientError::ConnectionLost);
+        }
+
         let coroutine = pin!(coroutine);
-        Ok(self.pump(coroutine)?)
+        let output = self.pump(coroutine).map_err(ManagesieveClientError::from);
+
+        if output
+            .as_ref()
+            .is_err_and(ManagesieveClientError::is_connection_lost)
+        {
+            self.lost = true;
+        }
+
+        output
     }
 
     fn handle(&self) -> Handle {
@@ -427,6 +562,7 @@ impl ManagesieveClientStd {
             handle,
             buffer: ReadBuffer::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT),
             read_timeout: Some(MANAGESIEVE_READ_TIMEOUT),
+            lost: false,
         }
     }
 
@@ -527,11 +663,22 @@ mod tests {
 
     use alloc::format;
 
-    use io_free::net::NetError;
+    use io_free::net::{NetEndpoint, NetError};
+    use io_sasl::{
+        mechanism::SaslMechanism,
+        rfc4616::plain::{SaslPlainCreds, SaslPlainError},
+    };
     use pimalaya_stream::proxy::Proxy;
     use url::Url;
 
-    use crate::{client::*, send::ManagesieveCommandSendError};
+    use crate::{
+        client::*,
+        coroutine::script::{Scripted, Step::*},
+        rfc5804::response::{
+            ManagesieveCompletion, ManagesieveResponseParseError, ManagesieveStatus,
+        },
+        send::ManagesieveCommandSendError,
+    };
 
     /// A server going silent mid-command fails the command once the read
     /// deadline passed, rather than blocking for ever.
@@ -572,15 +719,93 @@ mod tests {
         server.join().unwrap();
     }
 
-    /// A client built by `connect` runs its commands on the stream its
-    /// session opened, the greeting already read.
+    /// A server accepting the connection and never answering the
+    /// ClientHello fails an implicit TLS connect once the read deadline
+    /// passed, the handshake bounded as the reads are.
     #[test]
-    fn a_connected_client_runs_its_commands_on_the_opened_handle() {
+    fn a_silent_tls_peer_fails_the_connect_at_the_read_deadline() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
 
-        let server = thread::spawn(move || {
+        let _server = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            thread::sleep(Duration::from_secs(5));
+        });
+
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        thread::spawn(move || {
+            let url = Url::parse(&format!("sieves://127.0.0.1:{port}")).unwrap();
+            let opts = ManagesieveClientStdConnectOptions {
+                proxy: Proxy::None,
+                read_timeout: Some(Duration::from_millis(200)),
+                ..Default::default()
+            };
+            let _ = tx.send(ManagesieveClientStd::connect(&url, opts).map(|_| ()));
+        });
+
+        let res = rx.recv_timeout(Duration::from_secs(2));
+        let res = res.expect("connect still blocked 2 s after a 200 ms deadline");
+        let err = res.unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                ManagesieveClientError::SessionOpen(ManagesieveSessionOpenError::Net(
+                    NetError::TimedOut
+                ))
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// A server that stops reading fails a large PUTSCRIPT once the read
+    /// deadline passed, the write bounded as the reads are, and loses the
+    /// connection.
+    #[test]
+    fn a_peer_not_reading_fails_a_write_at_the_read_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let _server = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
+            stream.write_all(b"OK\r\n").unwrap();
+            thread::sleep(Duration::from_secs(5));
+        });
+
+        let mut client = connect_to(port, Some(Duration::from_millis(200)));
+        let (tx, rx) = std::sync::mpsc::channel();
+
+        thread::spawn(move || {
+            let put = client.put_script(String::from("big"), alloc::vec![b'#'; 64 << 20]);
+            let _ = tx.send((put.map(|_| ()), client.noop(None).map(|_| ())));
+        });
+
+        let res = rx.recv_timeout(Duration::from_secs(2));
+        let (put, next) = res.expect("PUTSCRIPT still writing 2 s after a 200 ms deadline");
+        let err = put.unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                ManagesieveClientError::ScriptPut(ManagesieveScriptPutError::Send(
+                    ManagesieveCommandSendError::Net(NetError::TimedOut)
+                ))
+            ),
+            "{err:?}"
+        );
+        assert!(
+            matches!(next, Err(ManagesieveClientError::ConnectionLost)),
+            "{next:?}"
+        );
+    }
+
+    /// A client built by `connect` runs its commands on the stream its
+    /// session opened, the greeting already read; with a first
+    /// connection on the host, that stream is not the default handle.
+    #[test]
+    fn a_connected_client_runs_its_commands_on_the_opened_handle() {
+        let (port, server) = serve(|stream| {
             stream.write_all(b"OK\r\n").unwrap();
             let mut noop = [0; 6];
             stream.read_exact(&mut noop).unwrap();
@@ -588,16 +813,274 @@ mod tests {
             stream.write_all(b"OK\r\n").unwrap();
         });
 
-        let url = Url::parse(&format!("sieve://127.0.0.1:{port}")).unwrap();
-        let opts = ManagesieveClientStdConnectOptions {
-            proxy: Proxy::None,
-            ..Default::default()
-        };
-        let (mut client, _) = ManagesieveClientStd::connect(&url, opts).unwrap();
-
+        let mut client = connect_to(port, None);
         assert_eq!(client.handle(), HANDLE);
         client.noop(None).unwrap();
+        drop(client);
         server.join().unwrap();
+
+        let (first, idle) = serve(|_| {});
+        let (second, server) = serve(|stream| {
+            stream.write_all(b"OK\r\n").unwrap();
+            let mut noop = [0; 6];
+            stream.read_exact(&mut noop).unwrap();
+            assert_eq!(&noop, b"NOOP\r\n");
+            stream.write_all(b"OK\r\n").unwrap();
+        });
+
+        let host = NetHost::new(Default::default(), Proxy::None);
+        let mut client = ManagesieveClientStd::with_host(host, HANDLE);
+        let endpoint = |port| NetEndpoint::Tcp {
+            host: String::from("127.0.0.1"),
+            port,
+        };
+
+        let opened = client.run(async {
+            let connect = IO.connect(endpoint(first), Default::default()).await;
+            connect.map_err(ManagesieveSessionOpenError::from)
+        });
+        assert_eq!(opened.unwrap(), HANDLE);
+
+        let transport = ManagesieveSessionTransport::Tcp {
+            host: String::from("127.0.0.1"),
+            port: second,
+        };
+        client
+            .session_open(&transport, None, Default::default())
+            .unwrap();
+
+        assert_eq!(client.handle(), Handle(1));
+        client.noop(None).unwrap();
+        drop(client);
+        server.join().unwrap();
+        idle.join().unwrap();
+    }
+
+    /// A command failing at its read deadline leaves its response on the
+    /// wire, which would answer the next command: that one is refused
+    /// unwritten.
+    #[test]
+    fn a_timed_out_response_answers_no_later_command() {
+        let (port, server) = serve(|stream| {
+            stream.write_all(b"OK\r\n").unwrap();
+            let mut list = [0; 13];
+            stream.read_exact(&mut list).unwrap();
+            assert_eq!(&list, b"LISTSCRIPTS\r\n");
+            thread::sleep(Duration::from_millis(300));
+            let _ = stream.write_all(b"\"main\" ACTIVE\r\nOK\r\n");
+        });
+
+        let mut client = connect_to(port, Some(Duration::from_millis(200)));
+        let err = client.list_scripts().unwrap_err();
+        assert!(format!("{err:?}").contains("TimedOut"), "{err:?}");
+        assert!(err.is_connection_lost(), "{err:?}");
+
+        let deleted = client.delete_script(String::from("x"));
+        drop(client);
+        server.join().unwrap();
+
+        assert!(
+            matches!(deleted, Err(ManagesieveClientError::ConnectionLost)),
+            "{deleted:?}"
+        );
+    }
+
+    /// A line that does not lex stays in the buffer, and would fail every
+    /// later command after writing it: those are refused unwritten.
+    #[test]
+    fn a_malformed_line_fails_no_later_command() {
+        let (port, server) = serve(|stream| {
+            stream.write_all(b"OK\r\n").unwrap();
+            let mut noop = [0; 6];
+            stream.read_exact(&mut noop).unwrap();
+            stream.write_all(b"OK \"unterminated\r\n").unwrap();
+        });
+
+        let mut client = connect_to(port, None);
+        let err = client.noop(None).unwrap_err();
+        assert!(err.is_connection_lost(), "{err:?}");
+
+        let again = client.noop(None);
+        drop(client);
+        server.join().unwrap();
+
+        assert!(
+            matches!(again, Err(ManagesieveClientError::ConnectionLost)),
+            "{again:?}"
+        );
+    }
+
+    /// A cancellation whose reply was not read whole leaves the stream
+    /// inside it: the commands after it are refused unwritten.
+    #[test]
+    fn an_unread_cancellation_reply_fails_every_later_command() {
+        let (port, server) = serve(|stream| {
+            stream.write_all(b"\"SASL\" \"PLAIN\"\r\nOK\r\n").unwrap();
+            let mut auth = [0; 45];
+            stream.read_exact(&mut auth).unwrap();
+            assert_eq!(
+                &auth[..],
+                b"AUTHENTICATE \"PLAIN\" \"AGFsaWNlAHNlY3JldA==\"\r\n"
+            );
+            stream.write_all(b"\"\"\r\n").unwrap();
+            let mut cancel = [0; 5];
+            stream.read_exact(&mut cancel).unwrap();
+            assert_eq!(&cancel, b"\"*\"\r\n");
+            stream.write_all(b"NO \"abort").unwrap();
+            thread::sleep(Duration::from_millis(300));
+            let _ = stream.write_all(b"ed\"\r\n");
+        });
+
+        let mut client = connect_to(port, Some(Duration::from_millis(200)));
+        let creds = SaslPlainCreds {
+            authzid: None,
+            authcid: String::from("alice"),
+            passwd: String::from("secret").into(),
+        };
+        let opts = ManagesieveAuthenticateOptions {
+            initial_response: true,
+            ..Default::default()
+        };
+        let err = client.authenticate(creds.into(), opts).unwrap_err();
+        assert!(err.is_connection_lost(), "{err:?}");
+
+        let again = client.noop(None);
+        drop(client);
+        server.join().unwrap();
+
+        assert!(
+            matches!(again, Err(ManagesieveClientError::ConnectionLost)),
+            "{again:?}"
+        );
+    }
+
+    /// A NO read whole, even one ending an AUTHENTICATE cancelled
+    /// properly, leaves the stream between two responses: the next command
+    /// runs.
+    #[test]
+    fn a_refusal_read_whole_keeps_the_connection() {
+        let (port, server) = serve(|stream| {
+            stream.write_all(b"OK\r\n").unwrap();
+            let mut delete = [0; 18];
+            stream.read_exact(&mut delete).unwrap();
+            assert_eq!(&delete, b"DELETESCRIPT \"x\"\r\n");
+            stream
+                .write_all(b"NO (NONEXISTENT) \"no such script\"\r\n")
+                .unwrap();
+            let mut noop = [0; 6];
+            stream.read_exact(&mut noop).unwrap();
+            stream.write_all(b"OK\r\n").unwrap();
+        });
+
+        let mut client = connect_to(port, None);
+        let err = client.delete_script(String::from("x")).unwrap_err();
+        assert!(!err.is_connection_lost(), "{err:?}");
+
+        client.noop(None).unwrap();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    /// Which failures leave the stream out of step, whichever command
+    /// they reached, and which leave it between two responses.
+    #[test]
+    fn the_connection_is_lost_mid_response_only() {
+        let send = |err| ManagesieveClientError::from(ManagesieveNoopError::Send(err));
+        let plain = || ManagesieveAuthenticateError::Plain(SaslPlainError::UnexpectedChallenge);
+        let cancel = ManagesieveAuthenticateError::CancelFailed {
+            failure: Box::new(plain()),
+            cause: ManagesieveCommandSendError::Eof,
+        };
+        let parse = ManagesieveResponseParseError::UnterminatedQuoted;
+        let completion = |status| ManagesieveCompletion {
+            status,
+            code: None,
+            text: None,
+        };
+
+        for err in [
+            send(ManagesieveCommandSendError::Eof),
+            send(ManagesieveCommandSendError::ResponseTooLarge),
+            send(ManagesieveCommandSendError::ParseResponse(parse)),
+            send(ManagesieveCommandSendError::Net(NetError::TimedOut)),
+            ManagesieveClientError::from(cancel),
+            ManagesieveClientError::from(ManagesieveAuthenticateError::InvalidChallenge),
+            ManagesieveClientError::from(ManagesieveSessionOpenError::from(
+                ManagesieveAuthenticateError::Capability(ManagesieveCapabilityGetError::Send(
+                    ManagesieveCommandSendError::Eof,
+                )),
+            )),
+            ManagesieveClientError::from(ManagesieveStartTlsError::Injection),
+            ManagesieveClientError::from(ManagesieveGreetingGetError::Injection),
+            ManagesieveClientError::from(ManagesieveSessionOpenError::Net(NetError::Interrupted)),
+            ManagesieveClientError::Transport(Box::from("socket gone")),
+            ManagesieveClientError::ConnectionLost,
+        ] {
+            assert!(err.is_connection_lost(), "{err:?}");
+        }
+
+        for err in [
+            ManagesieveClientError::from(ManagesieveNoopError::Rejected(completion(
+                ManagesieveStatus::No,
+            ))),
+            ManagesieveClientError::from(ManagesieveNoopError::Rejected(completion(
+                ManagesieveStatus::Bye,
+            ))),
+            ManagesieveClientError::from(plain()),
+            ManagesieveClientError::from(ManagesieveAuthenticateError::UnexpectedOk),
+            ManagesieveClientError::from(ManagesieveAuthenticateError::UnsupportedMechanism(
+                SaslMechanism::Gssapi,
+            )),
+            ManagesieveClientError::from(ManagesieveSessionOpenError::StartTlsUnsupported),
+        ] {
+            assert!(!err.is_connection_lost(), "{err:?}");
+        }
+    }
+
+    /// The path `starttls` documents: STARTTLS, the upgrade run through
+    /// `run` under the same handle, then the capabilities read again over
+    /// TLS, as a server sends them, before the next command.
+    #[test]
+    fn starttls_upgrades_then_reads_the_capabilities_again() {
+        let steps = [
+            Write(b"STARTTLS\r\n"),
+            Read(b"OK\r\n"),
+            TlsUpgrade("localhost", &[]),
+            Read(b"\"SASL\" \"PLAIN\"\r\nOK\r\n"),
+            Write(b"UNAUTHENTICATE\r\n"),
+            Read(b"OK\r\n"),
+        ];
+        let mut client = Scripted::new(&steps);
+
+        client.starttls().unwrap();
+
+        let handle = client.handle();
+        client
+            .run(async move {
+                let upgrade = IO.tls_upgrade(handle, String::from("localhost"), Vec::new());
+                upgrade.await.map_err(ManagesieveSessionOpenError::from)
+            })
+            .unwrap();
+
+        let capabilities = client.greeting().unwrap();
+        assert_eq!(capabilities.sasl(), ["PLAIN"]);
+        assert!(!capabilities.starttls());
+
+        client.unauthenticate().unwrap();
+        client.finish();
+
+        assert!(ManagesieveClientStd::default_alpn().is_empty());
+        assert_eq!(ManagesieveClientStd::default_port("sieve"), 4190);
+    }
+
+    impl ManagesieveClient for Scripted<'_> {
+        fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, ManagesieveClientError>
+        where
+            F: Future<Output = Result<T, E>>,
+            ManagesieveClientError: From<E>,
+        {
+            Ok(self.pump(coroutine)?)
+        }
     }
 
     /// Every default of the async surface is a `Send` future.
@@ -626,5 +1109,41 @@ mod tests {
             Sasl::Anonymous(io_sasl::rfc4505::anonymous::SaslAnonymousCreds { message: None }),
             Default::default(),
         ));
+    }
+
+    /// Starts a server running `script` on its first connection, then
+    /// checking the client wrote nothing more before closing.
+    fn serve(
+        script: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
+    ) -> (u16, thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            script(&mut stream);
+
+            let mut rest = alloc::vec::Vec::new();
+            let _ = stream.read_to_end(&mut rest);
+            assert!(
+                rest.is_empty(),
+                "written after the connection was lost: {}",
+                String::from_utf8_lossy(&rest)
+            );
+        });
+
+        (port, server)
+    }
+
+    /// Connects to the server on `port`, without authenticating.
+    fn connect_to(port: u16, read_timeout: Option<Duration>) -> ManagesieveClientStd {
+        let url = Url::parse(&format!("sieve://127.0.0.1:{port}")).unwrap();
+        let opts = ManagesieveClientStdConnectOptions {
+            proxy: Proxy::None,
+            read_timeout,
+            ..Default::default()
+        };
+
+        ManagesieveClientStd::connect(&url, opts).unwrap().0
     }
 }

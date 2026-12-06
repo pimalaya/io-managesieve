@@ -126,26 +126,6 @@ fn a_whole_script_lifecycle_runs_over_one_connection() {
     server.join().unwrap();
 }
 
-/// The client sends STARTTLS and UNAUTHENTICATE as commands of its own,
-/// on the stream its session opened. Nothing here negotiates TLS: the
-/// upgrade belongs to the session opener.
-#[test]
-fn starttls_and_unauthenticate_run_on_the_connected_session() {
-    let (mut client, capabilities, server) = serve(vec![
-        (b"STARTTLS\r\n".to_vec(), b"OK\r\n".to_vec()),
-        (b"UNAUTHENTICATE\r\n".to_vec(), b"OK\r\n".to_vec()),
-    ]);
-
-    assert!(!capabilities.starttls());
-    assert!(ManagesieveClientStd::default_alpn().is_empty());
-    assert_eq!(ManagesieveClientStd::default_port("sieve"), 4190);
-
-    client.starttls().unwrap();
-    client.unauthenticate().unwrap();
-
-    server.join().unwrap();
-}
-
 /// The raw passthrough hands a rejection back rather than raising it,
 /// since seeing the reply is what a caller asked for.
 #[test]

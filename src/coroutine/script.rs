@@ -7,7 +7,7 @@
 
 use core::{future::Future, pin::pin};
 
-use alloc::{format, string::String, vec::Vec};
+use alloc::{collections::VecDeque, format, string::String, vec::Vec};
 
 use io_free::{
     buffer::{HostBuffers, ReadBuffer},
@@ -62,80 +62,112 @@ pub(crate) fn script<F: Future>(coroutine: F, steps: &[Step<'_>]) -> F::Output {
 /// Runs `coroutine` against `steps`, then checks every step was asked,
 /// telling the bytes left unread.
 pub(crate) fn run<F: Future>(coroutine: F, steps: &[Step<'_>]) -> Run<F::Output> {
-    let coroutine = pin!(coroutine);
-    let mut buffer = ReadBuffer::new(256 * 1024, 64 * 1024 * 1024);
-    let mut pump = Pump::<Managesieve, _, _>::new(coroutine, &mut buffer);
-    let mut steps = steps.iter().cloned();
-    let mut carry: Option<&[u8]> = None;
-
-    let output = loop {
-        let (ask, mut answer) = match pump.resume() {
-            PumpState::Yielded { request, answer } => (request, answer),
-            PumpState::Complete(output) => break output,
-        };
-
-        let step = carry.take().map(Step::Read).or_else(|| steps.next());
-
-        match (ask, step) {
-            (ManagesieveYield::Write(_), Some(Step::Fail(err))) => answer.fail::<NetWrite>(err),
-            (ManagesieveYield::Read(_), Some(Step::Fail(err))) => answer.fail::<NetRead>(err),
-            (ManagesieveYield::Connect(_), Some(Step::Fail(err))) => answer.fail::<NetConnect>(err),
-            (ManagesieveYield::TlsUpgrade(_), Some(Step::Fail(err))) => {
-                answer.fail::<NetTlsUpgrade>(err)
-            }
-            (ManagesieveYield::Write((_, written)), Some(Step::Write(expected))) => {
-                assert_eq!(escape(&written), escape(expected), "unexpected write");
-                answer.reply(ManagesieveOutput::Write(Ok(())));
-            }
-            (ManagesieveYield::Read((handle, _)), Some(Step::Read(bytes))) => {
-                let spare = answer.spare(handle).expect("read buffer full");
-                let n = bytes.len().min(spare.len());
-                spare[..n].copy_from_slice(&bytes[..n]);
-
-                if n < bytes.len() {
-                    carry = Some(&bytes[n..]);
-                }
-
-                answer.filled(handle, n);
-            }
-            (
-                ManagesieveYield::Connect(NetConnectTo { endpoint, profile }),
-                Some(Step::ConnectWith(expected, expected_profile)),
-            ) => {
-                assert_eq!(endpoint, expected, "unexpected endpoint");
-                assert_eq!(profile, expected_profile, "unexpected profile");
-                answer.reply(ManagesieveOutput::Connect(Ok(HANDLE)));
-            }
-            (
-                ManagesieveYield::Connect(NetConnectTo { endpoint, profile }),
-                Some(Step::Connect(expected)),
-            ) => {
-                assert_eq!(profile, NetProfile::default(), "unexpected profile");
-                assert_eq!(endpoint, expected, "unexpected endpoint");
-                answer.reply(ManagesieveOutput::Connect(Ok(HANDLE)));
-            }
-            (
-                ManagesieveYield::TlsUpgrade((_, host, alpn)),
-                Some(Step::TlsUpgrade(name, offered)),
-            ) => {
-                assert_eq!(host, name, "unexpected certificate host");
-                assert_eq!(alpn, offered, "unexpected ALPN protocols");
-                answer.reply(ManagesieveOutput::TlsUpgrade(Ok(())));
-            }
-            (ask, step) => panic!("expected {step:?}, got {}", describe(ask)),
-        }
-    };
-
-    drop(pump);
-
-    let carried = carry.map_or(0, <[u8]>::len);
-    assert_eq!(0, carried, "canned bytes never read");
-    let left: Vec<_> = steps.collect();
-    assert!(left.is_empty(), "steps never asked: {left:?}");
-
-    let unread = buffer.view(HANDLE).data().to_vec();
+    let mut scripted = Scripted::new(steps);
+    let output = scripted.pump(coroutine);
+    let unread = scripted.finish();
 
     Run { output, unread }
+}
+
+/// A scripted stream running coroutines one after the other, its read
+/// buffer living as long as it does, as a client's does.
+pub(crate) struct Scripted<'a> {
+    buffer: ReadBuffer,
+    steps: VecDeque<Step<'a>>,
+    carry: Option<&'a [u8]>,
+}
+
+impl<'a> Scripted<'a> {
+    /// A stream answering `steps` in order.
+    pub(crate) fn new(steps: &[Step<'a>]) -> Self {
+        Self {
+            buffer: ReadBuffer::new(256 * 1024, 64 * 1024 * 1024),
+            steps: steps.iter().cloned().collect(),
+            carry: None,
+        }
+    }
+
+    /// Runs `coroutine` to completion against the next steps.
+    pub(crate) fn pump<F: Future>(&mut self, coroutine: F) -> F::Output {
+        let Self {
+            buffer,
+            steps,
+            carry,
+        } = self;
+
+        let coroutine = pin!(coroutine);
+        let mut pump = Pump::<Managesieve, _, _>::new(coroutine, buffer);
+
+        loop {
+            let (ask, mut answer) = match pump.resume() {
+                PumpState::Yielded { request, answer } => (request, answer),
+                PumpState::Complete(output) => break output,
+            };
+
+            let step = carry.take().map(Step::Read).or_else(|| steps.pop_front());
+
+            match (ask, step) {
+                (ManagesieveYield::Write(_), Some(Step::Fail(err))) => answer.fail::<NetWrite>(err),
+                (ManagesieveYield::Read(_), Some(Step::Fail(err))) => answer.fail::<NetRead>(err),
+                (ManagesieveYield::Connect(_), Some(Step::Fail(err))) => {
+                    answer.fail::<NetConnect>(err)
+                }
+                (ManagesieveYield::TlsUpgrade(_), Some(Step::Fail(err))) => {
+                    answer.fail::<NetTlsUpgrade>(err)
+                }
+                (ManagesieveYield::Write((_, written)), Some(Step::Write(expected))) => {
+                    assert_eq!(escape(&written), escape(expected), "unexpected write");
+                    answer.reply(ManagesieveOutput::Write(Ok(())));
+                }
+                (ManagesieveYield::Read((handle, _)), Some(Step::Read(bytes))) => {
+                    let spare = answer.spare(handle).expect("read buffer full");
+                    let n = bytes.len().min(spare.len());
+                    spare[..n].copy_from_slice(&bytes[..n]);
+
+                    if n < bytes.len() {
+                        *carry = Some(&bytes[n..]);
+                    }
+
+                    answer.filled(handle, n);
+                }
+                (
+                    ManagesieveYield::Connect(NetConnectTo { endpoint, profile }),
+                    Some(Step::ConnectWith(expected, expected_profile)),
+                ) => {
+                    assert_eq!(endpoint, expected, "unexpected endpoint");
+                    assert_eq!(profile, expected_profile, "unexpected profile");
+                    answer.reply(ManagesieveOutput::Connect(Ok(HANDLE)));
+                }
+                (
+                    ManagesieveYield::Connect(NetConnectTo { endpoint, profile }),
+                    Some(Step::Connect(expected)),
+                ) => {
+                    assert_eq!(profile, NetProfile::default(), "unexpected profile");
+                    assert_eq!(endpoint, expected, "unexpected endpoint");
+                    answer.reply(ManagesieveOutput::Connect(Ok(HANDLE)));
+                }
+                (
+                    ManagesieveYield::TlsUpgrade((_, host, alpn)),
+                    Some(Step::TlsUpgrade(name, offered)),
+                ) => {
+                    assert_eq!(host, name, "unexpected certificate host");
+                    assert_eq!(alpn, offered, "unexpected ALPN protocols");
+                    answer.reply(ManagesieveOutput::TlsUpgrade(Ok(())));
+                }
+                (ask, step) => panic!("expected {step:?}, got {}", describe(ask)),
+            }
+        }
+    }
+
+    /// Checks every step was asked, then tells the bytes left unread.
+    pub(crate) fn finish(mut self) -> Vec<u8> {
+        let carried = self.carry.map_or(0, <[u8]>::len);
+        assert_eq!(0, carried, "canned bytes never read");
+        let left: Vec<_> = self.steps.into_iter().collect();
+        assert!(left.is_empty(), "steps never asked: {left:?}");
+
+        self.buffer.view(HANDLE).data().to_vec()
+    }
 }
 
 fn describe(ask: ManagesieveYield) -> String {

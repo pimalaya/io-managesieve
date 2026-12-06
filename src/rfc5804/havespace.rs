@@ -15,6 +15,9 @@
 //!
 //! # Example
 //!
+//! The stream must be ready: connected, TLS negotiated, the greeting read
+//! and the session authenticated.
+//!
 //! ```rust,no_run
 //! use std::{
 //!     io::{Read, Write},
@@ -31,6 +34,7 @@
 //! use io_managesieve::{
 //!     coroutine::{Managesieve, ManagesieveOutput, ManagesieveYield},
 //!     rfc5804::havespace::managesieve_have_space,
+//!     send::MAX_RESPONSE,
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:4190").unwrap();
@@ -38,7 +42,7 @@
 //! let io = Io::<Managesieve>::new();
 //! let space = managesieve_have_space(io, Handle(0), "vacation", 1024);
 //! let coroutine = pin!(space);
-//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let buffer = ReadBuffer::new(4096, 2 * MAX_RESPONSE);
 //! let mut pump = Pump::<Managesieve, _, _>::new(coroutine, buffer);
 //!
 //! let () = loop {

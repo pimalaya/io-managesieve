@@ -25,13 +25,21 @@
 //! The exchange is cancelled properly when a mechanism refuses what the
 //! server said. RFC 5804 section 2.1 gives clients the `"*"` string for
 //! it, and sending it leaves a session the caller can keep using
-//! instead of a stream out of step with its server.
+//! instead of a stream out of step with its server; a cancellation not
+//! written, or whose reply was not read whole, fails with
+//! [`ManagesieveAuthenticateError::CancelFailed`].
 //!
 //! [RFC 5804 section 2.1]: https://www.rfc-editor.org/rfc/rfc5804#section-2.1
+//!
 //! # Example
+//!
+//! The stream must be connected and TLS negotiated; the example reads the
+//! greeting before authenticating, as a server sends it first. Both
+//! coroutines are pumped by the same loop over the same read buffer.
 //!
 //! ```rust,no_run
 //! use std::{
+//!     future::Future,
 //!     io::{Read, Write},
 //!     net::TcpStream,
 //!     pin::pin,
@@ -45,13 +53,22 @@
 //! };
 //! use io_managesieve::{
 //!     coroutine::{Managesieve, ManagesieveOutput, ManagesieveYield},
-//!     rfc5804::authenticate::{
-//!         ManagesieveAuthenticateOptions, managesieve_authenticate,
+//!     rfc5804::{
+//!         authenticate::{
+//!             ManagesieveAuthenticateOptions, managesieve_authenticate,
+//!         },
+//!         greeting::managesieve_greeting_get,
 //!     },
+//!     send::MAX_RESPONSE,
 //! };
 //! use io_sasl::rfc4616::plain::SaslPlainCreds;
 //!
 //! let mut stream = TcpStream::connect("localhost:4190").unwrap();
+//! let mut buffer = ReadBuffer::new(4096, 2 * MAX_RESPONSE);
+//! let io = Io::<Managesieve>::new();
+//!
+//! let greeting = managesieve_greeting_get(io, Handle(0));
+//! pump(&mut stream, &mut buffer, greeting).unwrap();
 //!
 //! let creds = SaslPlainCreds {
 //!     authzid: None,
@@ -64,34 +81,40 @@
 //!     ..Default::default()
 //! };
 //!
-//! let io = Io::<Managesieve>::new();
 //! let auth = managesieve_authenticate(io, Handle(0), creds, opts);
-//! let coroutine = pin!(auth);
-//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
-//! let mut pump = Pump::<Managesieve, _, _>::new(coroutine, buffer);
-//!
-//! let capabilities = loop {
-//!     match pump.resume() {
-//!         PumpState::Yielded {
-//!             request,
-//!             mut answer,
-//!         } => match request {
-//!             ManagesieveYield::Write((_, bytes)) => {
-//!                 stream.write_all(&bytes).unwrap();
-//!                 answer.reply(ManagesieveOutput::Write(Ok(())));
-//!             }
-//!             ManagesieveYield::Read((handle, _)) => {
-//!                 let spare = answer.spare(handle).unwrap();
-//!                 let n = stream.read(spare).unwrap();
-//!                 answer.filled(handle, n);
-//!             }
-//!             _ => unreachable!("a command only reads and writes"),
-//!         },
-//!         PumpState::Complete(output) => break output.unwrap(),
-//!     }
-//! };
+//! let capabilities = pump(&mut stream, &mut buffer, auth).unwrap();
 //!
 //! println!("{capabilities}");
+//!
+//! fn pump<F: Future>(
+//!     stream: &mut TcpStream,
+//!     buffer: &mut ReadBuffer,
+//!     coroutine: F,
+//! ) -> F::Output {
+//!     let coroutine = pin!(coroutine);
+//!     let mut pump = Pump::<Managesieve, _, _>::new(coroutine, buffer);
+//!
+//!     loop {
+//!         match pump.resume() {
+//!             PumpState::Yielded {
+//!                 request,
+//!                 mut answer,
+//!             } => match request {
+//!                 ManagesieveYield::Write((_, bytes)) => {
+//!                     stream.write_all(&bytes).unwrap();
+//!                     answer.reply(ManagesieveOutput::Write(Ok(())));
+//!                 }
+//!                 ManagesieveYield::Read((handle, _)) => {
+//!                     let spare = answer.spare(handle).unwrap();
+//!                     let n = stream.read(spare).unwrap();
+//!                     answer.filled(handle, n);
+//!                 }
+//!                 _ => unreachable!("a command only reads and writes"),
+//!             },
+//!             PumpState::Complete(output) => return output,
+//!         }
+//!     }
+//! }
 //! ```
 
 use alloc::{boxed::Box, vec::Vec};
@@ -246,12 +269,27 @@ pub enum ManagesieveAuthenticateError {
     /// named rather than silently skipped.
     #[error("ManageSieve AUTHENTICATE failed: {} mechanism is not supported by this crate", .0.as_str())]
     UnsupportedMechanism(SaslMechanism),
-    /// The server answered OK before the mechanism sent anything.
+    /// The server answered OK before the mechanism sent anything, or,
+    /// for a mechanism speaking second, before the challenge it answers.
     #[error("ManageSieve AUTHENTICATE failed: server returned OK before the mechanism could send")]
     UnexpectedOk,
     /// A challenge line was not one string.
+    ///
+    /// The exchange ends without answering it, the server waiting for a
+    /// client response: the stream is out of step.
     #[error("ManageSieve AUTHENTICATE failed: malformed server challenge")]
     InvalidChallenge,
+    /// The exchange was cancelled after `failure`, and the cancellation
+    /// was not written, or its reply not read whole: the stream is out of
+    /// step.
+    #[error("{failure}, and the cancellation failed: {cause}")]
+    CancelFailed {
+        /// Why the mechanism refused what the server said.
+        failure: Box<ManagesieveAuthenticateError>,
+        /// Why the cancellation failed.
+        #[source]
+        cause: ManagesieveCommandSendError,
+    },
     /// A challenge or a final SASL response was not valid base64.
     #[error("ManageSieve AUTHENTICATE failed: invalid base64 in server challenge")]
     InvalidBase64,
@@ -300,10 +338,16 @@ pub enum ManagesieveAuthenticateError {
 /// coroutine stays free of randomness.
 ///
 /// The exchange reads a logical line at a time, answering each challenge
-/// before the response is over. A mechanism refusing a challenge cancels
-/// the exchange with the `"*"` string, reads the reply and fails with the
-/// mechanism's error. Returns the capabilities read back when
-/// `opts.ensure_capabilities` asked for them, an empty set otherwise.
+/// before the response is over. The lines read before the command or a
+/// client response is written cannot answer it and are skipped, but for a
+/// BYE, which ends the exchange without writing. A mechanism refusing a
+/// challenge cancels the exchange with the `"*"` string, reads the reply
+/// and fails with the mechanism's error. An OK ending the exchange before
+/// the mechanism sent its credentials, or before a mechanism speaking
+/// second got its challenge, fails with
+/// [`ManagesieveAuthenticateError::UnexpectedOk`]. Returns the
+/// capabilities read back when `opts.ensure_capabilities` asked for them,
+/// an empty set otherwise.
 pub async fn managesieve_authenticate<V: ManagesieveIo>(
     io: Io<V>,
     handle: Handle,
@@ -316,6 +360,8 @@ pub async fn managesieve_authenticate<V: ManagesieveIo>(
     let payload = mechanism.resume(SaslArg::None)?.map(SecretBox::from);
 
     let inline = opts.initial_response && inlines(name);
+    let speaks_second = payload.is_none();
+    let mut challenged = false;
 
     let (initial_response, mut pending) = match payload {
         Some(payload) if inline => (Some(payload), None),
@@ -327,10 +373,12 @@ pub async fn managesieve_authenticate<V: ManagesieveIo>(
         initial_response,
     };
 
-    managesieve_drain(io, handle).await;
-
-    debug!("send auth");
-    write(io, handle, cmd.into()).await?;
+    if managesieve_drain(io, handle).await {
+        debug!("session closed before the command, not sending it");
+    } else {
+        debug!("send auth");
+        write(io, handle, cmd.into()).await?;
+    }
 
     let completion = loop {
         debug!("read challenge");
@@ -347,18 +395,27 @@ pub async fn managesieve_authenticate<V: ManagesieveIo>(
 
         let payload = match pending.take() {
             Some(payload) => Ok(Some(payload)),
-            None => match base64.decode(challenge) {
-                Ok(challenge) => mechanism
-                    .resume(SaslArg::Input(&challenge))
-                    .map(|payload| payload.map(SecretBox::from)),
-                Err(_) => Err(ManagesieveAuthenticateError::InvalidBase64),
-            },
+            None => {
+                challenged = true;
+
+                match base64.decode(challenge) {
+                    Ok(challenge) => mechanism
+                        .resume(SaslArg::Input(&challenge))
+                        .map(|payload| payload.map(SecretBox::from)),
+                    Err(_) => Err(ManagesieveAuthenticateError::InvalidBase64),
+                }
+            }
         };
 
         let payload = match payload {
             Ok(payload) => payload,
             Err(err) => return Err(managesieve_auth_cancel(io, handle, err).await),
         };
+
+        if managesieve_drain(io, handle).await {
+            debug!("session closed before the client response, not sending it");
+            continue;
+        }
 
         let payload = payload.as_ref().map(ExposeSecret::expose_secret);
 
@@ -370,7 +427,7 @@ pub async fn managesieve_authenticate<V: ManagesieveIo>(
         return Err(ManagesieveAuthenticateError::Rejected(completion));
     }
 
-    if pending.is_some() {
+    if pending.is_some() || (speaks_second && !challenged) {
         return Err(ManagesieveAuthenticateError::UnexpectedOk);
     }
 
@@ -433,36 +490,48 @@ fn client_response(payload: &[u8]) -> Vec<u8> {
 ///
 /// The reply itself is thrown away: what the caller needs is why the
 /// mechanism refused, and reading it is only what leaves the session
-/// usable. A connection dying under the cancellation, or a reply past
-/// [`MAX_RESPONSE`] bytes, is not worth reporting over the failure that
-/// caused it.
+/// usable. The lines read before the `"*"` is written answer nothing and
+/// are skipped, but for a BYE, which is read as the reply without
+/// writing. A cancellation not written, or a reply not read whole (the
+/// connection dying, a line that does not parse, a reply past
+/// [`MAX_RESPONSE`] bytes), gives back
+/// [`ManagesieveAuthenticateError::CancelFailed`] around `err`: the
+/// stream is out of step.
 async fn managesieve_auth_cancel<V: ManagesieveIo>(
     io: Io<V>,
     handle: Handle,
     err: ManagesieveAuthenticateError,
 ) -> ManagesieveAuthenticateError {
+    let failed = |err, cause| {
+        debug!("cancellation failed: {cause}");
+
+        ManagesieveAuthenticateError::CancelFailed {
+            failure: Box::new(err),
+            cause,
+        }
+    };
+
     debug!("cancel exchange");
 
-    if let Err(cause) = io.write_owned(handle, b"\"*\"\r\n".to_vec()).await {
-        debug!("cancellation not sent: {cause}");
-        return err;
+    if managesieve_drain(io, handle).await {
+        debug!("session closed before the cancellation, not sending it");
+    } else if let Err(cause) = io.write_owned(handle, b"\"*\"\r\n".to_vec()).await {
+        return failed(err, cause.into());
     }
 
     debug!("read cancellation reply");
     let mut taken = 0;
 
-    while taken < MAX_RESPONSE {
+    loop {
         match managesieve_line_read(io, handle, &mut taken, false).await {
-            Ok(ManagesieveLine::Completion(_)) => break,
-            Ok(ManagesieveLine::Data(_)) => continue,
-            Err(cause) => {
-                debug!("cancellation got no reply: {cause}");
-                break;
+            Ok(ManagesieveLine::Completion(_)) => return err,
+            Ok(ManagesieveLine::Data(_)) if taken >= MAX_RESPONSE => {
+                return failed(err, ManagesieveCommandSendError::ResponseTooLarge);
             }
+            Ok(ManagesieveLine::Data(_)) => continue,
+            Err(cause) => return failed(err, cause),
         }
     }
-
-    err
 }
 
 /// The mechanisms this crate frames, one arm per [`Sasl`] variant it
@@ -557,7 +626,7 @@ mod tests {
     use crate::{
         coroutine::{
             Managesieve,
-            script::{HANDLE, Step::*, script},
+            script::{HANDLE, Step::*, run, script},
         },
         rfc5804::authenticate::*,
         send::managesieve_response_read,
@@ -586,18 +655,91 @@ mod tests {
         script(auth(plain(), Default::default()), &steps).unwrap();
     }
 
-    /// The empty challenge and the completion arrive in one read, which a
-    /// server has no reason to do and a proxy or a test double very well
-    /// might: the completion is already buffered, so the exchange ends
-    /// rather than waiting for bytes nobody will send.
+    /// The empty challenge and a completion arrive in one read: the
+    /// completion was sent before the client response it would answer, so
+    /// it answers nothing and is skipped, and the exchange reads the one
+    /// sent after the response.
     #[test]
     fn a_read_carrying_more_than_one_line_is_drained_before_asking_for_another() {
         let steps = [
             Write(b"AUTHENTICATE \"PLAIN\"\r\n"),
-            Read(b"\"\"\r\nOK\r\n"),
+            Read(b"\"\"\r\nOK \"early\"\r\n"),
             Write(PLAIN_RESPONSE),
+            Read(b"NO \"real\"\r\n"),
         ];
-        script(auth(plain(), Default::default()), &steps).unwrap();
+        let err = script(auth(plain(), Default::default()), &steps).unwrap_err();
+
+        assert!(
+            matches!(&err, ManagesieveAuthenticateError::Rejected(completion) if completion.text.as_deref() == Some("real")),
+            "{err:?}"
+        );
+    }
+
+    /// An OK buffered behind the username challenge was sent before the
+    /// username: it cannot end the exchange, which goes on to the
+    /// password.
+    #[test]
+    fn a_completion_buffered_with_a_challenge_answers_no_client_response() {
+        let steps = [
+            Write(b"AUTHENTICATE \"LOGIN\"\r\n"),
+            Read(b"\"VXNlcm5hbWU6\"\r\nOK\r\n"),
+            Write(b"\"YWxpY2U=\"\r\n"),
+            Read(b"\"UGFzc3dvcmQ6\"\r\n"),
+            Write(b"\"c2VjcmV0\"\r\n"),
+            Read(b"OK\r\n"),
+        ];
+        script(auth(login(), Default::default()), &steps).unwrap();
+    }
+
+    /// A BYE read before a client response closed the session: the
+    /// exchange ends on it without writing the response.
+    #[test]
+    fn a_bye_read_before_a_client_response_ends_the_exchange() {
+        let steps = [
+            Write(b"AUTHENTICATE \"PLAIN\"\r\n"),
+            Read(b"\"\"\r\nBYE \"shutting down\"\r\n"),
+        ];
+        let err = script(auth(plain(), Default::default()), &steps).unwrap_err();
+
+        assert!(
+            matches!(&err, ManagesieveAuthenticateError::Rejected(completion) if completion.status == ManagesieveStatus::Bye),
+            "{err:?}"
+        );
+    }
+
+    /// A BYE read before the command closed the session: the exchange
+    /// ends on it without writing the command.
+    #[test]
+    fn a_bye_read_before_the_command_ends_the_exchange() {
+        let steps = [Read(b"OK\r\nBYE \"shutting down\"\r\n")];
+        let exchange = async {
+            managesieve_response_read(IO, HANDLE).await.unwrap();
+            auth(plain(), inline()).await
+        };
+        let err = script(exchange, &steps).unwrap_err();
+
+        assert!(
+            matches!(&err, ManagesieveAuthenticateError::Rejected(completion) if completion.status == ManagesieveStatus::Bye),
+            "{err:?}"
+        );
+    }
+
+    /// CRAM-MD5 speaks second: an OK before its challenge ends an
+    /// exchange in which the client proved nothing.
+    #[cfg(feature = "cram-md5")]
+    #[test]
+    fn cram_md5_refuses_an_ok_before_its_challenge() {
+        let creds = io_sasl::rfc2195::cram_md5::SaslCramMd5Creds {
+            username: String::from("alice"),
+            secret: SecretString::from("secret"),
+        };
+        let steps = [Write(b"AUTHENTICATE \"CRAM-MD5\"\r\n"), Read(b"OK\r\n")];
+        let err = script(auth(creds, inline()), &steps).unwrap_err();
+
+        assert!(
+            matches!(err, ManagesieveAuthenticateError::UnexpectedOk),
+            "{err:?}"
+        );
     }
 
     #[test]
@@ -646,8 +788,8 @@ mod tests {
         ));
     }
 
-    /// A connection dying under the cancellation is not worth reporting
-    /// over the failure that caused it.
+    /// A connection dying under the cancellation still reports the
+    /// failure that caused it, and says the stream is out of step.
     #[test]
     fn an_unanswered_cancellation_returns_the_mechanism_error() {
         let steps = [
@@ -658,10 +800,36 @@ mod tests {
         ];
         let err = script(auth(plain(), inline()), &steps).unwrap_err();
 
+        let ManagesieveAuthenticateError::CancelFailed { failure, cause } = err else {
+            panic!("expected CancelFailed, got {err:?}");
+        };
+
         assert!(matches!(
-            err,
+            *failure,
             ManagesieveAuthenticateError::Plain(SaslPlainError::UnexpectedChallenge)
         ));
+        assert!(matches!(cause, ManagesieveCommandSendError::Eof));
+    }
+
+    /// A completion read before the `"*"` is written cannot be its reply:
+    /// the cancellation reads the one sent after it.
+    #[test]
+    fn a_line_read_before_the_cancellation_is_not_its_reply() {
+        let steps = [
+            Write(AUTH_PLAIN),
+            Read(b"\"\"\r\nNO \"early\"\r\n"),
+            Write(b"\"*\"\r\n"),
+            Read(b"NO \"aborted\"\r\n"),
+        ];
+        let run = run(auth(plain(), inline()), &steps);
+
+        assert!(matches!(
+            run.output,
+            Err(ManagesieveAuthenticateError::Plain(
+                SaslPlainError::UnexpectedChallenge
+            ))
+        ));
+        assert!(run.unread.is_empty());
     }
 
     #[test]

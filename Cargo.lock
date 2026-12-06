@@ -440,7 +440,7 @@ dependencies = [
 [[package]]
 name = "io-free"
 version = "0.1.0"
-source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#9732ab36aa5cff5817569349461dacf2d415729f"
+source = "git+https://github.com/pimalaya/io-free?branch=coroutine-v2#d0ef73b72590e3ee1ba269677fecbddad3bb573a"
 
 [[package]]
 name = "io-managesieve"
@@ -730,7 +730,7 @@ checksum = "9b4f627cb1b25917193a259e49bdad08f671f8d9708acfd5fe0a8c1455d87220"
 [[package]]
 name = "pimalaya-stream"
 version = "0.4.1"
-source = "git+https://github.com/pimalaya/stream?branch=coroutine-v2#7774c15cc1c60ed380c5e70b8c09c805a0c973a6"
+source = "git+https://github.com/pimalaya/stream?branch=coroutine-v2#0d79cfe96d2f6c1ddc678a998d592d070c023ae1"
 dependencies = [
  "anyhow",
  "io-free",

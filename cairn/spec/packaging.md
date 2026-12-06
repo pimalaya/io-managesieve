@@ -18,7 +18,7 @@ The features SHALL follow the family layering (GUIDELINES.md cargo-006). `client
 `cram-md5` SHALL imply `client` and stay off, a weak mechanism reaching a build only by request. The io-sasl dependency SHALL name no preparation feature: io-sasl prepares the credentials of PLAIN and SCRAM in every build, which is what RFC 5804 section 2.1 requires of a client.
 
 ### Requirement: Dependencies
-The vocabulary SHALL depend only on `thiserror`, and the coroutine layer only on `base64`, `io-free`, `io-sasl`, `log`, `secrecy` and `thiserror`. `base64`, `io-free`, `io-sasl`, `log`, `pimalaya-stream`, `rand`, `secrecy` and `url` SHALL be optional and pulled by the features needing them. A TLS implementation SHALL NOT be a direct dependency. Until io-free and pimalaya-stream are released, they SHALL be taken by `[patch.crates-io]` git pins on their `coroutine-v2` branches, which deny.toml allows.
+The vocabulary SHALL depend only on `thiserror`, and the coroutine layer only on `base64`, `io-free`, `io-sasl`, `log`, `secrecy` and `thiserror`. `base64`, `io-free`, `io-sasl`, `log`, `pimalaya-stream`, `rand`, `secrecy` and `url` SHALL be optional and pulled by the features needing them. A TLS implementation SHALL NOT be a direct dependency. While io-free and pimalaya-stream are unpublished, they SHALL be taken from git by `[patch.crates-io]` pins, and deny.toml SHALL allow those git sources.
 
 ### Requirement: Layout
 The source tree SHALL mirror the specification: `rfc5804` holds the whole protocol, one module per command plus `response` and `capability`. Code spanning the commands SHALL live at the crate root: `coroutine`, `send`, `session`, `client` and the private `utils`.

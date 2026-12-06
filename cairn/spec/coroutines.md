@@ -17,13 +17,13 @@ Each command SHALL be an `async fn(io, handle, ..)` returning `Result<Output, Er
 ### Requirement: Incremental reading
 A coroutine reading a response SHALL read each byte once: a logical line arriving over several reads SHALL be searched for its line ending, lexed and copied a single time, and a line already read SHALL be consumed from the host's buffer.
 
-`managesieve_response_read` and the authentication exchange SHALL share one line reader. A response SHALL fail with `ResponseTooLarge` once its bytes, the lines already read included, reach `MAX_RESPONSE` before its completion, without asking a further read; in the authentication exchange the bound applies to the line being read.
+`managesieve_response_read` and the authentication exchange SHALL share one line reader. A response SHALL fail with `ResponseTooLarge` once its bytes, the lines already read included, reach `MAX_RESPONSE` before its completion, without asking a further read, and when its completion ends past `MAX_RESPONSE`, so that the same bytes fail however the reads split them; in the authentication exchange the bound applies to the line being read.
 
 ### Requirement: Error shape
 Each command SHALL declare its own error enum, normalising to `"ManageSieve <COMMAND> failed: <cause>"`, with a `Rejected(ManagesieveCompletion)` variant for a NO or BYE and a `Send` variant wrapping the base exchange, whose `Net` variant carries the host's failure of a network request. RFC wire tokens SHALL keep their exact spelling.
 
 ### Requirement: Documented exchanges
-Every command module SHALL open with an example driving its coroutine through an io-free `Pump`, compiled as a doctest, since driving that loop correctly is the whole contract.
+Every command module SHALL open with an example driving its coroutine through an io-free `Pump`, compiled as a doctest, since driving that loop correctly is the whole contract. Each example SHALL state the stream the coroutine needs (connected, TLS negotiated, the greeting read, the session authenticated), and every example and doc test SHALL read into a buffer limited to twice `MAX_RESPONSE`, as the std client does, so a legal response cannot make it fail. The AUTHENTICATE example SHALL read the greeting first.
 
 ### Requirement: Vocabulary and bounds
 `coroutine::Managesieve` SHALL be the io-free vocabulary of the coroutines, holding `NetRead`, `NetWrite`, `NetConnect` and `NetTlsUpgrade`. Every command coroutine SHALL be an `async fn` taking an `Io` token and the `Handle` of its stream, bounded by `ManagesieveIo` (reads and writes), and the session coroutines by `ManagesieveSessionIo` (plus connect and TLS upgrade), never by a concrete vocabulary, so an application's own vocabulary holding those requests runs them.

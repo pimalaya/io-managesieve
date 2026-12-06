@@ -17,7 +17,7 @@ Adding a mechanism to io-sasl SHALL cost one arm in the dispatch enum, one in it
 A mechanism whose exchange is not the standard challenge-response SHALL be refused as `UnsupportedMechanism`, naming it. The two Kerberos relays are those: what they answer is what the caller's own security context produced rather than what the server sent, which takes a yield vocabulary this coroutine does not have.
 
 ### Requirement: Server-first mechanisms
-A mechanism answering the first resume with `WantsRead` SHALL send its command bare and feed the server's first challenge back. LOGIN SHALL be treated as server-first whatever the options say, since RFC 5804 section 2.1 tells servers to reject an initial response for a mechanism that speaks second.
+A mechanism answering the first resume with `WantsRead` SHALL send its command bare and feed the server's first challenge back. An OK before that challenge SHALL fail the exchange with `UnexpectedOk`, whatever the mechanism would accept: io-sasl's CRAM-MD5 completes on `Done` in any state. LOGIN SHALL be treated as server-first whatever the options say, since RFC 5804 section 2.1 tells servers to reject an initial response for a mechanism that speaks second.
 
 ### Requirement: Initial response
 `initial_response` SHALL inline the mechanism's first payload with the command. Unlike IMAP, no capability gates it: the ManageSieve grammar carries one unconditionally, so the session opener SHALL turn it on.
@@ -29,7 +29,7 @@ The final server data MAY arrive in the `SASL` response code of the OK; it SHALL
 With the `scram` feature, `ManagesieveAuthenticateOptions::scram` SHALL carry an io-sasl `SaslScramOptions` to every SCRAM profile, and `ManagesieveSessionOpenOptions::scram` SHALL hand its own to the exchange the session runs. Their default SHALL be io-sasl's. A server announcing an iteration count outside those bounds SHALL fail the exchange with the mechanism's error, through the cancellation below, before any key is derived.
 
 ### Requirement: Cancellation
-When a mechanism refuses what the server said, the coroutine SHALL send the `"*"` string RFC 5804 section 2.1 gives clients, read the reply and discard it, then report the mechanism's failure. A caller is left with a session it can keep using rather than a stream out of step with its server.
+When a mechanism refuses what the server said, the coroutine SHALL send the `"*"` string RFC 5804 section 2.1 gives clients, read the reply and discard it, then report the mechanism's failure. A caller is left with a session it can keep using rather than a stream out of step with its server. A `"*"` not written, or a reply not read whole, SHALL fail with `CancelFailed`, carrying the mechanism's failure and the cause, the stream being out of step.
 
 ### Requirement: Credentials in memory
 `ManagesieveAuthenticateCommand` SHALL hold its initial response as a `SecretBox<[u8]>`, and the exchange SHALL hold a mechanism payload awaiting its challenge the same way, so that neither prints through `Debug` and both are zeroised when dropped. The bytes handed to the host in a write request are the host's.

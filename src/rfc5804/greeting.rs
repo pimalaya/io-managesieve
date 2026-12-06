@@ -17,6 +17,9 @@
 //!
 //! # Example
 //!
+//! The stream must be connected, and TLS negotiated when the transport is
+//! implicit TLS.
+//!
 //! ```rust,no_run
 //! use std::{
 //!     io::{Read, Write},
@@ -33,13 +36,14 @@
 //! use io_managesieve::{
 //!     coroutine::{Managesieve, ManagesieveOutput, ManagesieveYield},
 //!     rfc5804::greeting::managesieve_greeting_get,
+//!     send::MAX_RESPONSE,
 //! };
 //!
 //! let mut stream = TcpStream::connect("localhost:4190").unwrap();
 //!
 //! let io = Io::<Managesieve>::new();
 //! let coroutine = pin!(managesieve_greeting_get(io, Handle(0)));
-//! let buffer = ReadBuffer::new(4096, 1024 * 1024);
+//! let buffer = ReadBuffer::new(4096, 2 * MAX_RESPONSE);
 //! let mut pump = Pump::<Managesieve, _, _>::new(coroutine, buffer);
 //!
 //! let capabilities = loop {

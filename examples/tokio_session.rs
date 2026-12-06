@@ -20,6 +20,7 @@ use io_free::{
 };
 use io_managesieve::{
     coroutine::{Managesieve, ManagesieveOutput, ManagesieveYield},
+    send::MAX_RESPONSE,
     session::{
         ManagesieveSessionOpenOptions, ManagesieveSessionTransport, managesieve_session_open,
     },
@@ -41,7 +42,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let io = Io::<Managesieve>::new();
     let session = pin!(managesieve_session_open(io, &transport, None::<Sasl>, opts));
-    let mut pump = Pump::<Managesieve, _, _>::new(session, ReadBuffer::new(4096, 1024 * 1024));
+    let buffer = ReadBuffer::new(4096, 2 * MAX_RESPONSE);
+    let mut pump = Pump::<Managesieve, _, _>::new(session, buffer);
     let mut stream: Option<TcpStream> = None;
 
     let (_, data) = loop {

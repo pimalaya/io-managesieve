@@ -64,9 +64,16 @@ pub struct ManagesieveClientStdConnectOptions {
     pub session: ManagesieveSessionOpenOptions,
     /// How long a read waits for the server, `None` waiting for ever.
     ///
-    /// Defaults to [`MANAGESIEVE_READ_TIMEOUT`]: a server gone silent, or
-    /// a connection a middle-box dropped, fails the command rather than
-    /// blocking it.
+    /// Defaults to [`MANAGESIEVE_READ_TIMEOUT`]: a server gone silent
+    /// mid-response, or a connection a middle-box dropped, fails the read
+    /// rather than blocking it, and loses the connection. It bounds the
+    /// connect too, through a proxy or not, the TLS handshake of the
+    /// connect or of an upgrade, and each write to a server not reading,
+    /// as the connect and write timeouts of pimalaya-stream's
+    /// [`NetHost`]. Each socket operation has the whole timeout (the TCP
+    /// connect to each resolved address, each handshake read or write),
+    /// not the connect as a whole. The name resolution and the connect of
+    /// a Unix-domain socket wait for ever.
     pub read_timeout: Option<Duration>,
 }
 
@@ -124,13 +131,29 @@ impl ManagesieveClientStd {
 
         let transport = ManagesieveSessionTransport::from_url(url)?;
         let sasl = sasl.map(with_client_nonce);
-        let mut client = Self::with_host(NetHost::new(tls, proxy), HANDLE);
+        let mut host = NetHost::new(tls, proxy);
+        host.set_connect_timeout(read_timeout);
+        host.set_write_timeout(read_timeout);
+        let mut client = Self::with_host(host, HANDLE);
         client.read_timeout = read_timeout;
-        let open = managesieve_session_open(IO, &transport, sasl, session);
-        let (handle, data) = client.run(open)?;
-        client.handle = handle;
+        let capabilities = client.session_open(&transport, sasl, session)?;
 
-        Ok((client, data.capabilities))
+        Ok((client, capabilities))
+    }
+
+    /// Opens a session on the host with [`managesieve_session_open`], then
+    /// runs the commands on the handle it opened.
+    pub(super) fn session_open(
+        &mut self,
+        transport: &ManagesieveSessionTransport,
+        sasl: Option<Sasl>,
+        session: ManagesieveSessionOpenOptions,
+    ) -> Result<ManagesieveCapabilities, ManagesieveClientError> {
+        let open = managesieve_session_open(IO, transport, sasl, session);
+        let (handle, data) = self.run(open)?;
+        self.handle = handle;
+
+        Ok(data.capabilities)
     }
 }
 

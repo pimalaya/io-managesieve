@@ -31,6 +31,7 @@ use io_managesieve::{
         listscripts::managesieve_script_list,
         logout::managesieve_logout,
     },
+    send::MAX_RESPONSE,
 };
 use io_sasl::rfc4616::plain::SaslPlainCreds;
 
@@ -50,7 +51,7 @@ fn main() {
     let password = env::var("PASSWORD").expect("PASSWORD should be defined");
 
     let mut stream = TcpStream::connect((host.as_str(), port)).expect("should connect");
-    let mut buffer = ReadBuffer::new(4096, 16 * 1024 * 1024);
+    let mut buffer = ReadBuffer::new(4096, 2 * MAX_RESPONSE);
 
     let capabilities = run(
         &mut stream,

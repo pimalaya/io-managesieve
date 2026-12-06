@@ -50,13 +50,8 @@ Each test of master is kept under its name unless listed here.
 - `session::tests::starttls_over_a_local_socket_fails_before_opening_a_socket`, `the_session_connects_with_its_profile_and_alpn`, `bytes_past_the_starttls_ok_refuse_the_upgrade`
 - `client::tests::a_silent_server_fails_the_command_at_its_read_deadline`, `a_connected_client_runs_its_commands_on_the_opened_handle`, `the_async_commands_are_send`
 
-## Left for the owner
-
-- SASL LOGIN: after the username answered the first challenge, an OK before the password is accepted, io-sasl's LOGIN completing on `Done` in any state; master did the same. io-imap refuses the inline case (`completes_inline`); here LOGIN is never inline, so refusing it would be a new rule on the exchange.
-- `from_url` errors carry the whole URL, userinfo included, where io-imap shows only scheme, host and port.
-
 ## Left for the owner, as on master
 
-- SASL LOGIN accepts an OK after the username, before the password: io-sasl's LOGIN completes on `Done` in any state (io-imap guards it with `completes_inline`).
-- `ManagesieveSessionTransport::from_url` errors print the whole URL, credentials included, where io-imap prints only scheme, host and port.
+- SASL LOGIN: after the username answered the first challenge, an OK before the password is accepted, io-sasl's LOGIN completing on `Done` in any state; master did the same. io-imap refuses the inline case (`completes_inline`); here LOGIN is never inline, so refusing it would be a new rule on the exchange.
+- [x] `ManagesieveSessionTransport::from_url` errors print the whole URL, credentials included, where io-imap prints only scheme, host and port. Done on 2026-12-06 by url-errors-without-credentials.
 - No fuzz run: the flake exposes no `fuzz` devShell (the parser-hardening change's open task).
