@@ -29,6 +29,11 @@
 //! written, or whose reply was not read whole, fails with
 //! [`ManagesieveAuthenticateError::CancelFailed`].
 //!
+//! Nothing cancels an exchange the server accepted. A mechanism refusing
+//! the OK ending it, a server signature that does not verify for one,
+//! fails with [`ManagesieveAuthenticateError::Unverified`], and the
+//! stream is not to be used.
+//!
 //! [RFC 5804 section 2.1]: https://www.rfc-editor.org/rfc/rfc5804#section-2.1
 //!
 //! # Example
@@ -286,6 +291,13 @@ pub enum ManagesieveAuthenticateError {
         /// Why the cancellation failed.
         cause: ManagesieveCommandSendError,
     },
+    /// The server answered OK, and the client refused its final answer
+    /// with the error held: SASL data not valid base64 or refused by the
+    /// mechanism, or an exchange ended before the mechanism verified it.
+    ///
+    /// The server holds a session the client did not verify, which no
+    /// cancellation undoes: the stream is not to be used.
+    Unverified(Box<ManagesieveAuthenticateError>),
     /// A challenge or a final SASL response was not valid base64.
     InvalidBase64,
     /// The SASL ANONYMOUS mechanism failed.
@@ -334,6 +346,9 @@ impl fmt::Display for ManagesieveAuthenticateError {
             Self::CancelFailed { failure, .. } => {
                 write!(f, "{failure}, and the cancellation failed")
             }
+            Self::Unverified(failure) => {
+                write!(f, "{failure}, after the server accepted the exchange")
+            }
             Self::InvalidBase64 => {
                 f.write_str("ManageSieve AUTHENTICATE failed: invalid base64 in server challenge")
             }
@@ -358,6 +373,7 @@ impl Error for ManagesieveAuthenticateError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::CancelFailed { cause: err, .. } => Some(err),
+            Self::Unverified(failure) => failure.source(),
             Self::Anonymous(err) => Some(err),
             #[cfg(feature = "cram-md5")]
             Self::CramMd5(err) => Some(err),
@@ -459,9 +475,12 @@ impl From<ManagesieveCommandSendError> for ManagesieveAuthenticateError {
 /// and fails with the mechanism's error. An OK ending the exchange before
 /// the mechanism sent its credentials, or before a mechanism speaking
 /// second got its challenge, fails with
-/// [`ManagesieveAuthenticateError::UnexpectedOk`]. Returns the
-/// capabilities read back when `opts.ensure_capabilities` asked for them,
-/// an empty set otherwise.
+/// [`ManagesieveAuthenticateError::UnexpectedOk`]. A failure on the OK
+/// itself (SASL data that is not base64 or that the mechanism refuses, an
+/// end the mechanism refuses) has nothing left to cancel and fails with
+/// [`ManagesieveAuthenticateError::Unverified`]. Returns the capabilities
+/// read back when `opts.ensure_capabilities` asked for them, an empty set
+/// otherwise.
 pub async fn managesieve_authenticate<V: ManagesieveIo>(
     io: Io<V>,
     handle: Handle,
@@ -545,15 +564,18 @@ pub async fn managesieve_authenticate<V: ManagesieveIo>(
         return Err(ManagesieveAuthenticateError::UnexpectedOk);
     }
 
-    if let Some(ManagesieveResponseCode::Sasl(data)) = &completion.code {
-        let data = base64
-            .decode(data)
-            .map_err(|_| ManagesieveAuthenticateError::InvalidBase64)?;
+    let verified = match &completion.code {
+        Some(ManagesieveResponseCode::Sasl(data)) => match base64.decode(data) {
+            Ok(data) => mechanism.resume(SaslArg::Input(&data)),
+            Err(_) => Err(ManagesieveAuthenticateError::InvalidBase64),
+        },
+        _ => Ok(None),
+    };
 
-        mechanism.resume(SaslArg::Input(&data))?;
+    if let Err(err) = verified.and_then(|_| mechanism.resume(SaslArg::Done)) {
+        debug!("final answer refused, session not verified");
+        return Err(ManagesieveAuthenticateError::Unverified(Box::new(err)));
     }
-
-    mechanism.resume(SaslArg::Done)?;
 
     let capabilities = match opts.ensure_capabilities {
         true => {
@@ -1013,6 +1035,74 @@ mod tests {
         let err = script(auth(login(), Default::default()), &steps).unwrap_err();
 
         assert!(matches!(err, ManagesieveAuthenticateError::InvalidBase64));
+    }
+
+    /// A final SASL response that is not base64 fails an exchange the
+    /// server accepted: nothing is left to cancel, and the error says so.
+    #[test]
+    fn a_final_answer_not_decoded_says_the_server_accepted() {
+        let steps = [Write(AUTH_PLAIN), Read(b"OK (SASL \"not base64!!\")\r\n")];
+        let err = script(auth(plain(), inline()), &steps).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            "ManageSieve AUTHENTICATE failed: invalid base64 in server challenge, \
+             after the server accepted the exchange"
+        );
+        assert!(err.source().is_none(), "{err:?}");
+    }
+
+    /// The exchange of RFC 7677 section 3, its OK carrying a signature
+    /// that does not verify: the mechanism's failure is told apart from
+    /// one cancelled, each level said once.
+    #[cfg(feature = "scram")]
+    #[test]
+    fn a_wrong_server_signature_says_the_server_accepted() {
+        use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
+
+        let creds = SaslScramCreds {
+            username: String::from("user"),
+            password: SecretString::from("pencil"),
+            nonce: b"rOprNGfwEbeRWgbNEkqO".to_vec(),
+            channel_binding: SaslGs2ChannelBinding::Unsupported,
+        };
+
+        let client_first = format!(
+            "AUTHENTICATE \"SCRAM-SHA-256\" \"{}\"\r\n",
+            base64.encode("n,,n=user,r=rOprNGfwEbeRWgbNEkqO")
+        );
+        let server_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,\
+                            s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
+        let server_first = format!("\"{}\"\r\n", base64.encode(server_first));
+        let client_final = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,\
+                            p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
+        let client_final = format!("\"{}\"\r\n", base64.encode(client_final));
+        let signature = format!("v={}", base64.encode([0; 32]));
+        let ok = format!("OK (SASL \"{}\")\r\n", base64.encode(signature));
+
+        let steps = [
+            Write(client_first.as_bytes()),
+            Read(server_first.as_bytes()),
+            Write(client_final.as_bytes()),
+            Read(ok.as_bytes()),
+        ];
+        let err = script(auth(Sasl::ScramSha256(creds), inline()), &steps).unwrap_err();
+
+        let mut chain = Vec::new();
+        let mut level: Option<&dyn Error> = Some(&err);
+
+        while let Some(err) = level {
+            chain.push(err.to_string());
+            level = err.source();
+        }
+
+        assert_eq!(
+            chain,
+            [
+                "ManageSieve AUTHENTICATE failed, after the server accepted the exchange",
+                "SASL SCRAM failed: server signature mismatch",
+            ]
+        );
     }
 
     #[test]

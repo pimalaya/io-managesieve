@@ -95,9 +95,23 @@ use crate::send::MAX_RESPONSE;
 use crate::{
     coroutine::*,
     rfc5804::{
-        authenticate::*, capability::*, checkscript::*, deletescript::*, getscript::*, greeting::*,
-        havespace::*, listscripts::*, logout::*, noop::*, putscript::*, raw::*, renamescript::*,
-        response::ManagesieveResponse, setactive::*, starttls::*, unauthenticate::*,
+        authenticate::*,
+        capability::*,
+        checkscript::*,
+        deletescript::*,
+        getscript::*,
+        greeting::*,
+        havespace::*,
+        listscripts::*,
+        logout::*,
+        noop::*,
+        putscript::*,
+        raw::*,
+        renamescript::*,
+        response::{ManagesieveCompletion, ManagesieveResponse, ManagesieveStatus},
+        setactive::*,
+        starttls::*,
+        unauthenticate::*,
     },
     send::ManagesieveCommandSendError,
     session::*,
@@ -168,7 +182,7 @@ pub enum ManagesieveClientError {
     /// An earlier command lost the connection (see
     /// [`is_connection_lost`](Self::is_connection_lost)), so this one
     /// was refused unwritten: what is left of a response on the stream
-    /// would answer it.
+    /// would answer it, or the session on it is over.
     ConnectionLost,
 }
 
@@ -338,8 +352,8 @@ impl From<ManagesieveSessionOpenError> for ManagesieveClientError {
 }
 
 impl ManagesieveClientError {
-    /// Whether the command left the stream out of step with the server,
-    /// so that no command may run on it again.
+    /// Whether no command may run on the stream again: the command left
+    /// it out of step with the server, or ended the session on it.
     ///
     /// ManageSieve has no tags: a response is the one following its
     /// command. A command failing after its write may leave the rest of
@@ -353,9 +367,18 @@ impl ManagesieveClientError {
     /// STARTTLS), a failed TLS upgrade, a failure of the implementor's
     /// transport, and [`ConnectionLost`](Self::ConnectionLost) itself.
     ///
-    /// A NO or a BYE read whole loses nothing, and neither does a refusal
-    /// before any write; a BYE closes the session, and the next command
-    /// fails on the end of the stream.
+    /// The session ends on a BYE, whichever command it answered, the
+    /// server closing the connection after it, and on an AUTHENTICATE the
+    /// server accepted while the client refused its final answer
+    /// ([`Unverified`]): the server holds a session the client did not
+    /// verify.
+    ///
+    /// A NO read whole loses nothing, and neither does a refusal before
+    /// any write, nor a mechanism refusing a challenge, the exchange
+    /// cancelled. The raw passthrough returns a BYE in its response, not
+    /// in an error: its caller reads the status.
+    ///
+    /// [`Unverified`]: ManagesieveAuthenticateError::Unverified
     pub fn is_connection_lost(&self) -> bool {
         use ManagesieveAuthenticateError as Auth;
         use ManagesieveGreetingGetError as Greeting;
@@ -372,19 +395,83 @@ impl ManagesieveClientError {
             source = err.source();
         }
 
-        matches!(
-            self,
+        let rejection = self.rejection();
+
+        if rejection.is_some_and(|completion| completion.status == ManagesieveStatus::Bye) {
+            return true;
+        }
+
+        match self {
             Self::ConnectionLost
-                | Self::Transport(_)
-                | Self::Greeting(Greeting::Injection)
-                | Self::StartTls(StartTls::Injection)
-                | Self::Authenticate(Auth::InvalidChallenge)
-                | Self::SessionOpen(
-                    Session::Greeting(Greeting::Injection)
-                        | Session::StartTls(StartTls::Injection)
-                        | Session::Authenticate(Auth::InvalidChallenge)
-                )
-        )
+            | Self::Transport(_)
+            | Self::Greeting(Greeting::Injection)
+            | Self::StartTls(StartTls::Injection)
+            | Self::SessionOpen(
+                Session::Greeting(Greeting::Injection) | Session::StartTls(StartTls::Injection),
+            ) => true,
+            Self::Authenticate(err) | Self::SessionOpen(Session::Authenticate(err)) => match err {
+                Auth::InvalidChallenge
+                | Auth::CancelFailed { .. }
+                | Auth::Unverified(_)
+                | Auth::ParseResponse(_)
+                | Auth::Send(_) => true,
+                Auth::Rejected(_)
+                | Auth::UnsupportedMechanism(_)
+                | Auth::UnexpectedOk
+                | Auth::InvalidBase64
+                | Auth::Anonymous(_)
+                | Auth::External(_)
+                | Auth::Login(_)
+                | Auth::Plain(_)
+                | Auth::Oauthbearer(_)
+                | Auth::Xoauth2(_) => false,
+                Auth::Capability(ManagesieveCapabilityGetError::Rejected(_)) => false,
+                Auth::Capability(ManagesieveCapabilityGetError::Send(_)) => true,
+                #[cfg(feature = "cram-md5")]
+                Auth::CramMd5(_) => false,
+                #[cfg(feature = "scram")]
+                Auth::Scram(_) => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The NO or BYE completion the server refused the command with, or a
+    /// step of the session opening.
+    fn rejection(&self) -> Option<&ManagesieveCompletion> {
+        use ManagesieveAuthenticateError as Auth;
+        use ManagesieveCapabilityGetError as Capability;
+        use ManagesieveGreetingGetError as Greeting;
+        use ManagesieveSessionOpenError as Session;
+        use ManagesieveStartTlsError as StartTls;
+
+        match self {
+            Self::Greeting(Greeting::Rejected(completion))
+            | Self::Capability(Capability::Rejected(completion))
+            | Self::StartTls(StartTls::Rejected(completion))
+            | Self::Authenticate(
+                Auth::Rejected(completion) | Auth::Capability(Capability::Rejected(completion)),
+            )
+            | Self::Logout(ManagesieveLogoutError::Rejected(completion))
+            | Self::Noop(ManagesieveNoopError::Rejected(completion))
+            | Self::Unauthenticate(ManagesieveUnauthenticateError::Rejected(completion))
+            | Self::HaveSpace(ManagesieveHaveSpaceError::Rejected(completion))
+            | Self::ScriptList(ManagesieveScriptListError::Rejected(completion))
+            | Self::ScriptGet(ManagesieveScriptGetError::Rejected(completion))
+            | Self::ScriptPut(ManagesieveScriptPutError::Rejected(completion))
+            | Self::ScriptCheck(ManagesieveScriptCheckError::Rejected(completion))
+            | Self::ScriptActivate(ManagesieveScriptActivateError::Rejected(completion))
+            | Self::ScriptDelete(ManagesieveScriptDeleteError::Rejected(completion))
+            | Self::ScriptRename(ManagesieveScriptRenameError::Rejected(completion))
+            | Self::SessionOpen(
+                Session::Greeting(Greeting::Rejected(completion))
+                | Session::StartTls(StartTls::Rejected(completion))
+                | Session::Authenticate(
+                    Auth::Rejected(completion) | Auth::Capability(Capability::Rejected(completion)),
+                ),
+            ) => Some(completion),
+            _ => None,
+        }
     }
 }
 
@@ -431,7 +518,8 @@ macro_rules! managesieve_client_commands {
         ///
         /// ManageSieve has no tags, so a command failing after its write
         /// can leave the rest of its response on the stream, where it would
-        /// answer the next command. An implementation of [`run`] on its own
+        /// answer the next command, and a server ends the session with a
+        /// BYE when it wants. An implementation of [`run`] on its own
         /// host must do what [`ManagesieveClientStd`] does: once a command
         /// failed with an error whose [`is_connection_lost`] is true, refuse
         /// every command on that stream, with
@@ -687,8 +775,8 @@ pub use crate::session::{default_alpn, default_port};
 /// [`is_connection_lost`](ManagesieveClientError::is_connection_lost) is
 /// true, every command is refused unwritten with
 /// [`ManagesieveClientError::ConnectionLost`]: what is left of a response
-/// on the stream would answer it. A new client from
-/// [`connect`](Self::connect) reconnects.
+/// on the stream would answer it, or the session on it is over. A new
+/// client from [`connect`](Self::connect) reconnects.
 #[cfg(feature = "std")]
 pub struct ManagesieveClientStd {
     host: NetHost,
@@ -812,12 +900,14 @@ mod tests {
 
     use crate::{
         client::*,
-        coroutine::script::{Scripted, Step::*},
+        coroutine::script::{Scripted, Step, Step::*},
         rfc5804::response::{
             ManagesieveCompletion, ManagesieveResponseParseError, ManagesieveStatus,
         },
         send::ManagesieveCommandSendError,
     };
+
+    const AUTH_PLAIN: &[u8] = b"AUTHENTICATE \"PLAIN\" \"AGFsaWNlAHNlY3JldA==\"\r\n";
 
     /// A server going silent mid-command fails the command once the read
     /// deadline passed, rather than blocking for ever.
@@ -1184,10 +1274,260 @@ mod tests {
         server.join().unwrap();
     }
 
-    /// Which failures leave the stream out of step, whichever command
-    /// they reached, and which leave it between two responses.
+    /// A BYE closes the session: the commands after it are refused
+    /// unwritten, where they failed on the end of the stream.
     #[test]
-    fn the_connection_is_lost_mid_response_only() {
+    fn a_bye_fails_every_later_command() {
+        let (port, server) = serve(|stream| {
+            stream.write_all(b"OK\r\n").unwrap();
+            let mut noop = [0; 6];
+            stream.read_exact(&mut noop).unwrap();
+            assert_eq!(&noop, b"NOOP\r\n");
+            stream.write_all(b"BYE \"shutting down\"\r\n").unwrap();
+        });
+
+        let mut client = connect_to(port, None);
+        let err = client.noop(None).unwrap_err();
+        assert!(
+            matches!(
+                &err,
+                ManagesieveClientError::Noop(ManagesieveNoopError::Rejected(completion))
+                    if completion.status == ManagesieveStatus::Bye
+            ),
+            "{err:?}"
+        );
+        assert!(err.is_connection_lost(), "{err:?}");
+
+        let listed = client.script_list();
+        drop(client);
+        server.join().unwrap();
+
+        assert!(
+            matches!(listed, Err(ManagesieveClientError::ConnectionLost)),
+            "{listed:?}"
+        );
+    }
+
+    /// A BYE closes the session whichever command it answers, the
+    /// greeting and the capabilities AUTHENTICATE reads back included.
+    #[test]
+    fn a_bye_loses_the_connection_whichever_command_it_answers() {
+        const BYE: Step<'static> = Read(b"BYE \"shutting down\"\r\n");
+
+        let steps = [
+            BYE,
+            Write(b"CAPABILITY\r\n"),
+            BYE,
+            Write(b"STARTTLS\r\n"),
+            BYE,
+            Write(AUTH_PLAIN),
+            BYE,
+            Write(AUTH_PLAIN),
+            Read(b"OK\r\n"),
+            Write(b"CAPABILITY\r\n"),
+            BYE,
+            Write(b"LOGOUT\r\n"),
+            BYE,
+            Write(b"NOOP\r\n"),
+            BYE,
+            Write(b"UNAUTHENTICATE\r\n"),
+            BYE,
+            Write(b"HAVESPACE \"main\" 1\r\n"),
+            BYE,
+            Write(b"LISTSCRIPTS\r\n"),
+            BYE,
+            Write(b"GETSCRIPT \"main\"\r\n"),
+            BYE,
+            Write(b"PUTSCRIPT \"main\" {1+}\r\n#\r\n"),
+            BYE,
+            Write(b"CHECKSCRIPT {1+}\r\n#\r\n"),
+            BYE,
+            Write(b"SETACTIVE \"main\"\r\n"),
+            BYE,
+            Write(b"DELETESCRIPT \"main\"\r\n"),
+            BYE,
+            Write(b"RENAMESCRIPT \"main\" \"old\"\r\n"),
+            BYE,
+        ];
+        let mut client = Scripted::new(&steps);
+
+        let refresh = ManagesieveAuthenticateOptions {
+            ensure_capabilities: true,
+            ..inline()
+        };
+
+        let errs = [
+            client.greeting().unwrap_err(),
+            client.capability().unwrap_err(),
+            client.starttls().unwrap_err(),
+            client.authenticate(plain(), inline()).unwrap_err(),
+            client.authenticate(plain(), refresh).unwrap_err(),
+            client.logout().unwrap_err(),
+            client.noop(None).unwrap_err(),
+            client.unauthenticate().unwrap_err(),
+            client.have_space("main", 1).unwrap_err(),
+            client.script_list().unwrap_err(),
+            client.script_get("main").unwrap_err(),
+            client.script_put("main", b"#").unwrap_err(),
+            client.script_check(b"#").unwrap_err(),
+            client.script_activate(Some("main")).unwrap_err(),
+            client.script_delete("main").unwrap_err(),
+            client.script_rename("main", "old").unwrap_err(),
+        ];
+        client.finish();
+
+        for err in errs {
+            assert!(err.is_connection_lost(), "{err:?}");
+        }
+    }
+
+    /// A BYE closes the session at whichever step of its opening: the
+    /// greeting, STARTTLS, AUTHENTICATE.
+    #[test]
+    fn a_bye_loses_the_connection_at_every_step_of_the_opening() {
+        let steps = [
+            Read(b"BYE \"too many connections\"\r\n"),
+            Read(b"\"STARTTLS\"\r\nOK\r\n"),
+            Write(b"STARTTLS\r\n"),
+            Read(b"BYE \"shutting down\"\r\n"),
+            Read(b"\"SASL\" \"PLAIN\"\r\nOK\r\n"),
+            Write(AUTH_PLAIN),
+            Read(b"BYE \"shutting down\"\r\n"),
+        ];
+        let mut client = Scripted::new(&steps);
+
+        let transport = ManagesieveSessionTransport::Tcp {
+            host: String::from("localhost"),
+            port: 4190,
+        };
+        let starttls = ManagesieveSessionOpenOptions {
+            starttls: true,
+            ..Default::default()
+        };
+        let cleartext = ManagesieveSessionOpenOptions {
+            allow_cleartext_auth: true,
+            ..Default::default()
+        };
+        let mut start = |sasl: Option<Sasl>, opts| {
+            let start = managesieve_session_start(IO, HANDLE, &transport, sasl, opts);
+            client.run(start).unwrap_err()
+        };
+
+        let errs = [
+            start(None, Default::default()),
+            start(None, starttls),
+            start(Some(plain()), cleartext),
+        ];
+        client.finish();
+
+        for err in errs {
+            assert!(err.is_connection_lost(), "{err:?}");
+        }
+    }
+
+    /// A NO to AUTHENTICATE is a refusal read whole: the session is not
+    /// authenticated, the stream is between two responses, and the next
+    /// command runs.
+    #[test]
+    fn a_refused_authentication_keeps_the_connection() {
+        let (port, server) = serve(|stream| {
+            stream.write_all(b"\"SASL\" \"PLAIN\"\r\nOK\r\n").unwrap();
+            let mut auth = [0; 45];
+            stream.read_exact(&mut auth).unwrap();
+            stream
+                .write_all(b"NO \"Authentication failed\"\r\n")
+                .unwrap();
+            let mut noop = [0; 6];
+            stream.read_exact(&mut noop).unwrap();
+            assert_eq!(&noop, b"NOOP\r\n");
+            stream.write_all(b"OK\r\n").unwrap();
+        });
+
+        let mut client = connect_to(port, None);
+        let err = client.authenticate(plain(), inline()).unwrap_err();
+        assert!(!err.is_connection_lost(), "{err:?}");
+
+        client.noop(None).unwrap();
+        drop(client);
+        server.join().unwrap();
+    }
+
+    /// A server signature that does not verify fails an exchange the
+    /// server accepted: the session is not one the client may use, and the
+    /// commands after it are refused unwritten.
+    #[cfg(feature = "scram")]
+    #[test]
+    fn a_wrong_server_signature_fails_every_later_command() {
+        use base64::{Engine, engine::general_purpose::STANDARD as base64};
+        use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
+
+        const CLIENT_FIRST: &str = "biwsbj11c2VyLHI9ck9wck5HZndFYmVSV2diTkVrcU8=";
+        const SERVER_FIRST: &str = "cj1yT3ByTkdmd0ViZVJXZ2JORWtxTyVodllEcFdVYTJSYVRDQWZ1eEZJbGopaE5sRiRrMCxzPVcyMlphSjBTTlk3c29Fc1VFamI2Z1E9PSxpPTQwOTY=";
+        const CLIENT_FINAL: &str = "Yz1iaXdzLHI9ck9wck5HZndFYmVSV2diTkVrcU8laHZZRHBXVWEyUmFUQ0FmdXhGSWxqKWhObEYkazAscD1kSHpiWmFwV0lrNGpVaE4rVXRlOXl0YWc5empmTUhnc3FtbWl6N0FuZFZRPQ==";
+
+        let (port, server) = serve(|stream| {
+            stream
+                .write_all(b"\"SASL\" \"SCRAM-SHA-256\"\r\nOK\r\n")
+                .unwrap();
+
+            let command = format!("AUTHENTICATE \"SCRAM-SHA-256\" \"{CLIENT_FIRST}\"\r\n");
+            let mut read = alloc::vec![0; command.len()];
+            stream.read_exact(&mut read).unwrap();
+            assert_eq!(read, command.as_bytes());
+            let challenge = format!("\"{SERVER_FIRST}\"\r\n");
+            stream.write_all(challenge.as_bytes()).unwrap();
+
+            let response = format!("\"{CLIENT_FINAL}\"\r\n");
+            let mut read = alloc::vec![0; response.len()];
+            stream.read_exact(&mut read).unwrap();
+            assert_eq!(read, response.as_bytes());
+
+            let signature = format!("v={}", base64.encode([0; 32]));
+            let ok = format!("OK (SASL \"{}\")\r\n", base64.encode(signature));
+            stream.write_all(ok.as_bytes()).unwrap();
+        });
+
+        let creds = SaslScramCreds {
+            username: String::from("user"),
+            password: String::from("pencil").into(),
+            nonce: b"rOprNGfwEbeRWgbNEkqO".to_vec(),
+            channel_binding: SaslGs2ChannelBinding::Unsupported,
+        };
+
+        let mut client = connect_to(port, None);
+        let authenticated = client.authenticate(Sasl::ScramSha256(creds), inline());
+        let err = authenticated.unwrap_err();
+        assert!(err.is_connection_lost(), "{err:?}");
+
+        let again = client.noop(None);
+        drop(client);
+        server.join().unwrap();
+
+        assert!(
+            matches!(again, Err(ManagesieveClientError::ConnectionLost)),
+            "{again:?}"
+        );
+    }
+
+    /// A final SASL response that is not base64 ends an exchange the
+    /// server accepted and the client could not check, whatever the
+    /// mechanism: the connection is lost.
+    #[test]
+    fn a_final_answer_not_decoded_loses_the_connection() {
+        let steps = [Write(AUTH_PLAIN), Read(b"OK (SASL \"not base64!!\")\r\n")];
+        let mut client = Scripted::new(&steps);
+
+        let err = client.authenticate(plain(), inline()).unwrap_err();
+        client.finish();
+
+        assert!(err.is_connection_lost(), "{err:?}");
+    }
+
+    /// Which failures leave the stream out of step or end the session,
+    /// whichever command they reached, and which leave it between two
+    /// responses of a session still open.
+    #[test]
+    fn the_connection_is_lost_out_of_step_or_closed_only() {
         let send = |err| ManagesieveClientError::from(ManagesieveNoopError::Send(err));
         let plain = || ManagesieveAuthenticateError::Plain(SaslPlainError::UnexpectedChallenge);
         let cancel = ManagesieveAuthenticateError::CancelFailed {
@@ -1218,6 +1558,9 @@ mod tests {
             ManagesieveClientError::from(ManagesieveSessionOpenError::Net(NetError::Interrupted)),
             ManagesieveClientError::Transport(Box::from("socket gone")),
             ManagesieveClientError::ConnectionLost,
+            ManagesieveClientError::from(ManagesieveNoopError::Rejected(completion(
+                ManagesieveStatus::Bye,
+            ))),
         ] {
             assert!(err.is_connection_lost(), "{err:?}");
         }
@@ -1225,9 +1568,6 @@ mod tests {
         for err in [
             ManagesieveClientError::from(ManagesieveNoopError::Rejected(completion(
                 ManagesieveStatus::No,
-            ))),
-            ManagesieveClientError::from(ManagesieveNoopError::Rejected(completion(
-                ManagesieveStatus::Bye,
             ))),
             ManagesieveClientError::from(plain()),
             ManagesieveClientError::from(ManagesieveAuthenticateError::UnexpectedOk),
@@ -1348,5 +1688,20 @@ mod tests {
         };
 
         ManagesieveClientStd::connect(&url, opts).unwrap().0
+    }
+
+    fn plain() -> Sasl {
+        Sasl::Plain(SaslPlainCreds {
+            authzid: None,
+            authcid: String::from("alice"),
+            passwd: String::from("secret").into(),
+        })
+    }
+
+    fn inline() -> ManagesieveAuthenticateOptions {
+        ManagesieveAuthenticateOptions {
+            initial_response: true,
+            ..Default::default()
+        }
     }
 }

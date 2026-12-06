@@ -21,8 +21,9 @@
 //! network failure, the end of the stream, a line that does not parse or
 //! a response too large, leaves the rest of its response on the wire,
 //! which would answer the next command. A host runs no command on that
-//! stream again: `ManagesieveClientError::is_connection_lost` (std
-//! feature) tells those failures.
+//! stream again, nor on one whose session a BYE closed:
+//! `ManagesieveClientError::is_connection_lost` (client feature) tells
+//! both.
 
 use core::{error::Error, fmt};
 

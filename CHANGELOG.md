@@ -69,6 +69,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - **BREAKING**: Added `ManagesieveAuthenticateError::CancelFailed`, carrying the mechanism's failure and why the cancellation failed, when the `"*"` was not written or its reply not read whole; such an exchange returned the mechanism's error alone.
 
+- **BREAKING**: Added `ManagesieveAuthenticateError::Unverified`, carrying the failure of the client on the OK ending the exchange: a final SASL response that is not base64, or that the mechanism refuses; such an exchange returned that failure alone.
+
 ### Fixed
 
 - Stopped tracing the script a PUTSCRIPT or CHECKSCRIPT carries: `managesieve_send` traces the first line of a command and counts the bytes after it.
@@ -78,6 +80,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
   A completion buffered with a challenge no longer ends the exchange before the client answered it. A BYE among them ends the exchange without writing.
 
 - Made a mechanism speaking second, CRAM-MD5, refuse an OK sent before its challenge with `ManagesieveAuthenticateError::UnexpectedOk`, where it completed having proven nothing.
+
+- Made a mechanism failing on the OK ending AUTHENTICATE lose the connection.
+
+  A SCRAM server signature that does not verify, or a final SASL response that is not base64, fails with `ManagesieveAuthenticateError::Unverified`: `is_connection_lost` is true and `ManagesieveClientStd` refuses every later command, where it ran them on a session the client had not verified.
+
+- Made a BYE completion lose the connection, whichever command it answers.
+
+  `is_connection_lost` is true for the error carrying it and `ManagesieveClientStd` refuses every later command with `ConnectionLost`, where the next one failed on the end of the stream. The raw passthrough still returns a BYE in its response.
 
 ## [0.6.0] - 2026-11-21
 

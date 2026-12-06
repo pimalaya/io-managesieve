@@ -25,6 +25,13 @@ A mechanism answering the first resume with `WantsRead` SHALL send its command b
 ### Requirement: End of exchange
 The final server data MAY arrive in the `SASL` response code of the OK; it SHALL be decoded and fed to the mechanism before the exchange is closed. The mechanism SHALL then be resumed with `SaslArg::Done`, so one performing mutual authentication refuses an exchange that ended before it verified anything.
 
+A failure of any of the three (data that is not base64, a mechanism refusing the data, a mechanism refusing the end) SHALL fail the exchange with `Unverified`, holding that failure: the server answered OK and holds a session the client did not verify, which no cancellation undoes. `Unverified` SHALL print the message of the failure it holds, then `after the server accepted the exchange`, and SHALL return that failure's source.
+
+#### Scenario: A wrong server signature
+- GIVEN a SCRAM exchange whose OK carries a server signature that does not verify
+- WHEN the exchange ends
+- THEN it fails with `Unverified` holding the mechanism's `ServerSignatureMismatch`, and nothing is written after the client's final message
+
 ### Requirement: SCRAM iteration bounds
 With the `scram` feature, `ManagesieveAuthenticateOptions::scram` SHALL carry an io-sasl `SaslScramOptions` to every SCRAM profile, and `ManagesieveSessionOpenOptions::scram` SHALL hand its own to the exchange the session runs. Their default SHALL be io-sasl's. A server announcing an iteration count outside those bounds SHALL fail the exchange with the mechanism's error, through the cancellation below, before any key is derived.
 
