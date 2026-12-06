@@ -31,3 +31,5 @@ A `parse` target SHALL assert that arbitrary input always yields a response, an 
 
 A `read` target SHALL deliver the same bytes in arbitrary splits, followed by EOF, through a pump to `managesieve_response_read` and to the authentication exchange. It SHALL assert split invariance, `managesieve_response_read` standing after each read where `ManagesieveResponse::parse` stands on the bytes fed so far, down to the bytes left unread, and a cost bound, the bytes a resume of a reader allocates staying within a constant per byte fed whatever the number of reads. Neither reader SHALL ask for a read after EOF.
 
+### Requirement: The scripted host
+The scripted host of src/coroutine/script.rs SHALL take the shape io-imap's and io-smtp's take: the steps `Write`, `Read`, `ReadForever`, `Connect`, `ConnectWith`, `TlsUpgrade` and `Fail`; `script` returning the output of a coroutine, `run` returning it with the bytes left unread, and `Scripted`, running coroutines one after the other over one read buffer, which a test implements the client traits on. A canned read larger than the free space of the buffer SHALL be handed over in as many reads as it takes.

@@ -44,7 +44,7 @@ fn main() -> Result<(), Box<dyn Error>> {
 
     println!("{capabilities}");
 
-    for script in client.list_scripts()? {
+    for script in client.script_list()? {
         println!("{script}");
     }
 

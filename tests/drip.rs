@@ -22,7 +22,7 @@ use std::{
 use io_free::{
     buffer::ReadBuffer,
     io::Io,
-    net::Handle,
+    net::{Handle, NetOutput, NetYield},
     pump::{Pump, PumpState},
 };
 use io_managesieve::{
@@ -174,8 +174,10 @@ fn drip<F: Future>(coroutine: F, reads: &[&[u8]]) -> (F::Output, usize) {
                 request,
                 mut answer,
             } => match request {
-                ManagesieveYield::Write(_) => answer.reply(ManagesieveOutput::Write(Ok(()))),
-                ManagesieveYield::Read((handle, _)) => {
+                ManagesieveYield::Net(NetYield::Write(_)) => {
+                    answer.reply(ManagesieveOutput::Net(NetOutput::Write(Ok(()))))
+                }
+                ManagesieveYield::Net(NetYield::Read((handle, _))) => {
                     let bytes = reads.next().copied().unwrap_or_default();
                     let spare = answer.spare(handle).expect("read buffer full");
                     spare[..bytes.len()].copy_from_slice(bytes);

@@ -15,7 +15,10 @@ use std::{env, error::Error, io, pin::pin};
 use io_free::{
     buffer::ReadBuffer,
     io::Io,
-    net::{Handle, NetConnect, NetEndpoint, NetError, NetRead, NetTlsUpgrade, NetWrite},
+    net::{
+        Handle, NetConnect, NetEndpoint, NetError, NetOutput, NetRead, NetTlsUpgrade, NetWrite,
+        NetYield,
+    },
     pump::{Pump, PumpState},
 };
 use io_managesieve::{
@@ -53,7 +56,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         };
 
         match request {
-            ManagesieveYield::Connect(connect) => {
+            ManagesieveYield::Net(NetYield::Connect(connect)) => {
                 let NetEndpoint::Tcp { host, port } = connect.endpoint else {
                     answer.fail::<NetConnect>(refused("only plain TCP here"));
                     continue;
@@ -62,23 +65,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 match TcpStream::connect((host.as_str(), port)).await {
                     Ok(tcp) => {
                         stream = Some(tcp);
-                        answer.reply(ManagesieveOutput::Connect(Ok(Handle(0))));
+                        answer.reply(ManagesieveOutput::Net(NetOutput::Connect(Ok(Handle(0)))));
                     }
                     Err(err) => answer.fail::<NetConnect>(NetError::failed(err)),
                 }
             }
-            ManagesieveYield::TlsUpgrade(_) => {
+            ManagesieveYield::Net(NetYield::TlsUpgrade(_)) => {
                 answer.fail::<NetTlsUpgrade>(refused("no TLS connector here"));
             }
-            ManagesieveYield::Write((_, bytes)) => {
+            ManagesieveYield::Net(NetYield::Write((_, bytes))) => {
                 let tcp = stream.as_mut().expect("stream should be open");
 
                 match tcp.write_all(&bytes).await {
-                    Ok(()) => answer.reply(ManagesieveOutput::Write(Ok(()))),
+                    Ok(()) => answer.reply(ManagesieveOutput::Net(NetOutput::Write(Ok(())))),
                     Err(err) => answer.fail::<NetWrite>(NetError::failed(err)),
                 }
             }
-            ManagesieveYield::Read((handle, _)) => {
+            ManagesieveYield::Net(NetYield::Read((handle, _))) => {
                 let tcp = stream.as_mut().expect("stream should be open");
                 let spare = answer.spare(handle)?;
 
@@ -86,6 +89,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     Ok(n) => answer.filled(handle, n),
                     Err(err) => answer.fail::<NetRead>(NetError::failed(err)),
                 }
+            }
+            ManagesieveYield::Net(NetYield::Close(_)) => {
+                stream = None;
+                answer.reply(ManagesieveOutput::Net(NetOutput::Close(Ok(()))));
             }
         }
     };

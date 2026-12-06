@@ -1,11 +1,12 @@
 //! # ManageSieve client surfaces
 //!
 //! Two traits and one implementation of them. [`ManagesieveClient`] and
-//! [`ManagesieveClientAsync`] carry the command surface: implement one
-//! `run` method that pumps a coroutine against your transport, and
-//! inherit every command. [`ManagesieveClientStd`] is the opinionated
-//! blocking implementation, answering every request with
-//! pimalaya-stream's [`NetHost`] on the stream its session opened.
+//! [`ManagesieveClientAsync`] carry the command surface (`client`
+//! feature): implement one `run` method that pumps a coroutine against
+//! your transport, and inherit every command. [`ManagesieveClientStd`]
+//! (`std` feature) is the opinionated blocking implementation, answering
+//! every request with pimalaya-stream's [`NetHost`] on the stream its
+//! session opened.
 //!
 //! ManageSieve keeps no session context worth caching here: the
 //! capabilities are returned by [`greeting`], [`capability`] and
@@ -64,25 +65,35 @@
 //! [`authenticate`]: ManagesieveClient::authenticate
 //! [`managesieve_session_open`]: crate::session::managesieve_session_open
 
+#[cfg(feature = "std")]
+mod connect;
+
+use core::future::Future;
+#[cfg(feature = "std")]
 use core::{
     fmt,
-    future::Future,
     pin::{Pin, pin},
     time::Duration,
 };
 
 use alloc::{boxed::Box, string::String, vec::Vec};
 
+#[cfg(feature = "std")]
 use io_free::{
     buffer::ReadBuffer,
-    io::Io,
-    net::{Handle, NetConnect, NetConnectTo, NetError, NetRead, NetTlsUpgrade},
     pump::{Pump, PumpState},
 };
+use io_free::{
+    io::Io,
+    net::{Handle, NetError, NetProfile},
+};
 use io_sasl::mechanism::Sasl;
+#[cfg(feature = "std")]
 use pimalaya_stream::net::NetHost;
 use thiserror::Error;
 
+#[cfg(feature = "std")]
+use crate::send::MAX_RESPONSE;
 use crate::{
     coroutine::*,
     rfc5804::{
@@ -90,12 +101,11 @@ use crate::{
         havespace::*, listscripts::*, logout::*, noop::*, putscript::*, raw::*, renamescript::*,
         response::ManagesieveResponse, setactive::*, starttls::*, unauthenticate::*,
     },
-    send::{MAX_RESPONSE, ManagesieveCommandSendError},
+    send::ManagesieveCommandSendError,
     session::*,
 };
 
-mod connect;
-
+#[cfg(feature = "std")]
 #[doc(inline)]
 pub use connect::ManagesieveClientStdConnectOptions;
 
@@ -163,6 +173,12 @@ pub enum ManagesieveClientError {
         /// The ALPN protocols of the session options.
         session: Vec<String>,
     },
+    /// The session options name a network profile other than the
+    /// default, while [`ManagesieveClientStd`] holds the settings of
+    /// profile 0 only: [`ManagesieveClientStd::connect`] fails with it
+    /// before opening a socket.
+    #[error("ManageSieve network profile {} unsupported: the std client connects with profile 0 only", .0.0)]
+    ProfileUnsupported(NetProfile),
     /// The implementor's own transport failed.
     ///
     /// [`ManagesieveClientStd`] reports its network failures through the
@@ -288,6 +304,11 @@ macro_rules! managesieve_client_commands {
         pub trait ManagesieveClient {
             /// Runs a coroutine to completion, answering its read and
             /// write requests against the transport.
+            ///
+            /// The coroutines read with no deadline of their own: a host
+            /// sets its own, as [`ManagesieveClientStd`] does with the
+            /// read timeout of its `NetHost`, or a silent server holds a
+            /// command for ever.
             fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, ManagesieveClientError>
             where
                 F: Future<Output = Result<T, E>>,
@@ -329,6 +350,11 @@ macro_rules! managesieve_client_commands {
         pub trait ManagesieveClientAsync: Send {
             /// Runs a coroutine to completion, answering its read and
             /// write requests against the transport.
+            ///
+            /// The coroutines read with no deadline of their own: a host
+            /// sets its own, as [`ManagesieveClientStd`] does with the
+            /// read timeout of its `NetHost`, or a silent server holds a
+            /// command for ever.
             fn run<F, T, E>(
                 &mut self,
                 coroutine: F,
@@ -415,8 +441,8 @@ managesieve_client_commands! {
     }
 
     /// `NOOP` (RFC 5804 §2.13), returning the tag the server echoed.
-    fn noop(tag: Option<String>) -> Option<String> {
-        managesieve_noop(IO, handle, tag.as_deref())
+    fn noop(tag: Option<&str>) -> Option<String> {
+        managesieve_noop(IO, handle, tag)
     }
 
     /// `UNAUTHENTICATE` (RFC 5804 §2.14.1).
@@ -425,46 +451,46 @@ managesieve_client_commands! {
     }
 
     /// `HAVESPACE` (RFC 5804 §2.5), asking whether a script would fit.
-    fn have_space(name: String, size: u32) -> () {
-        managesieve_have_space(IO, handle, &name, size)
+    fn have_space(name: &str, size: u32) -> () {
+        managesieve_have_space(IO, handle, name, size)
     }
 
     /// `LISTSCRIPTS` (RFC 5804 §2.7).
-    fn list_scripts() -> Vec<ManagesieveScript> {
+    fn script_list() -> Vec<ManagesieveScript> {
         managesieve_script_list(IO, handle)
     }
 
     /// `GETSCRIPT` (RFC 5804 §2.9), returning the script bytes.
-    fn get_script(name: String) -> Vec<u8> {
-        managesieve_script_get(IO, handle, &name)
+    fn script_get(name: &str) -> Vec<u8> {
+        managesieve_script_get(IO, handle, name)
     }
 
     /// `PUTSCRIPT` (RFC 5804 §2.6), returning the warning text the
     /// server attached to an accepted script, if any.
-    fn put_script(name: String, script: Vec<u8>) -> Option<String> {
-        managesieve_script_put(IO, handle, &name, &script)
+    fn script_put(name: &str, script: &[u8]) -> Option<String> {
+        managesieve_script_put(IO, handle, name, script)
     }
 
     /// `CHECKSCRIPT` (RFC 5804 §2.12), returning the warning text the
     /// server attached to a valid script, if any.
-    fn check_script(script: Vec<u8>) -> Option<String> {
-        managesieve_script_check(IO, handle, &script)
+    fn script_check(script: &[u8]) -> Option<String> {
+        managesieve_script_check(IO, handle, script)
     }
 
     /// `SETACTIVE` (RFC 5804 §2.8), [`None`] deactivating whichever
     /// script is active.
-    fn activate_script(name: Option<String>) -> () {
-        managesieve_script_activate(IO, handle, name.as_deref())
+    fn script_activate(name: Option<&str>) -> () {
+        managesieve_script_activate(IO, handle, name)
     }
 
     /// `DELETESCRIPT` (RFC 5804 §2.10).
-    fn delete_script(name: String) -> () {
-        managesieve_script_delete(IO, handle, &name)
+    fn script_delete(name: &str) -> () {
+        managesieve_script_delete(IO, handle, name)
     }
 
     /// `RENAMESCRIPT` (RFC 5804 §2.11).
-    fn rename_script(name: String, new_name: String) -> () {
-        managesieve_script_rename(IO, handle, &name, &new_name)
+    fn script_rename(name: &str, new_name: &str) -> () {
+        managesieve_script_rename(IO, handle, name, new_name)
     }
 
     /// Sends an arbitrary command and returns its response verbatim,
@@ -472,8 +498,8 @@ managesieve_client_commands! {
     ///
     /// The CRLF is added when the caller left it out. A command
     /// carrying a literal is passed whole, marker and octets together.
-    fn raw(command: Vec<u8>) -> ManagesieveResponse {
-        managesieve_raw(IO, handle, &command)
+    fn raw(command: &[u8]) -> ManagesieveResponse {
+        managesieve_raw(IO, handle, command)
     }
 }
 
@@ -481,11 +507,13 @@ managesieve_client_commands! {
 /// default: 60 s, what the streams of pimalaya-stream waited before.
 ///
 /// It bounds the connect, the TLS handshake of a connect or an upgrade,
-/// and each write to a server not reading as well, as the connect and
-/// write timeouts of pimalaya-stream's [`NetHost`].
+/// and each write to a server not reading as well, as the read, connect
+/// and write timeouts of pimalaya-stream's [`NetHost`].
+#[cfg(feature = "std")]
 pub const MANAGESIEVE_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The capacity the read buffer of [`ManagesieveClientStd`] starts with.
+#[cfg(feature = "std")]
 const READ_BUFFER_SIZE: usize = 16 * 1024;
 
 /// The most the read buffer of [`ManagesieveClientStd`] grows to: past
@@ -494,6 +522,7 @@ const READ_BUFFER_SIZE: usize = 16 * 1024;
 /// full.
 ///
 /// [`ResponseTooLarge`]: crate::send::ManagesieveCommandSendError::ResponseTooLarge
+#[cfg(feature = "std")]
 const READ_BUFFER_LIMIT: usize = 2 * MAX_RESPONSE;
 
 /// Protocol constants rather than client state, they live next to the
@@ -518,14 +547,15 @@ pub use crate::session::{default_alpn, default_port};
 /// [`ManagesieveClientError::ConnectionLost`]: what is left of a response
 /// on the stream would answer it. A new client from
 /// [`connect`](Self::connect) reconnects.
+#[cfg(feature = "std")]
 pub struct ManagesieveClientStd {
     host: NetHost,
     handle: Handle,
     buffer: ReadBuffer,
-    read_timeout: Option<Duration>,
     lost: bool,
 }
 
+#[cfg(feature = "std")]
 impl ManagesieveClient for ManagesieveClientStd {
     fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, ManagesieveClientError>
     where
@@ -554,6 +584,7 @@ impl ManagesieveClient for ManagesieveClientStd {
     }
 }
 
+#[cfg(feature = "std")]
 impl ManagesieveClientStd {
     /// Builds a client running its commands on `handle` of `host`.
     fn with_host(host: NetHost, handle: Handle) -> Self {
@@ -561,7 +592,6 @@ impl ManagesieveClientStd {
             host,
             handle,
             buffer: ReadBuffer::new(READ_BUFFER_SIZE, READ_BUFFER_LIMIT),
-            read_timeout: Some(MANAGESIEVE_READ_TIMEOUT),
             lost: false,
         }
     }
@@ -588,62 +618,29 @@ impl ManagesieveClientStd {
         default_port(scheme)
     }
 
-    /// Runs a coroutine over [`Managesieve`] to completion, each request
-    /// answered by the host, a read waiting the client's read timeout at
-    /// most when it asked none.
+    /// Runs a coroutine over [`Managesieve`] to completion, each network
+    /// request answered by the host, a read asking no timeout waiting the
+    /// host's read timeout at most.
     ///
     /// The coroutine comes behind a trait object, so this loop compiles
     /// once per output type, not once per command.
     fn pump<O>(&mut self, coroutine: Pin<&mut dyn Future<Output = O>>) -> O {
-        let Self {
-            host,
-            buffer,
-            read_timeout,
-            ..
-        } = self;
-        let read_timeout = *read_timeout;
+        let Self { host, buffer, .. } = self;
         let mut pump = Pump::<Managesieve, _, _>::new(coroutine, buffer);
 
         loop {
             match pump.resume() {
                 PumpState::Yielded {
-                    request,
-                    mut answer,
-                } => match request {
-                    ManagesieveYield::Connect(NetConnectTo { endpoint, profile }) => {
-                        match host.connect(endpoint, profile) {
-                            Ok(handle) => answer.reply(ManagesieveOutput::Connect(Ok(handle))),
-                            Err(err) => answer.fail::<NetConnect>(err),
-                        }
-                    }
-                    ManagesieveYield::TlsUpgrade((handle, name, alpn)) => {
-                        match host.tls_upgrade(handle, &name, alpn) {
-                            Ok(()) => answer.reply(ManagesieveOutput::TlsUpgrade(Ok(()))),
-                            Err(err) => answer.fail::<NetTlsUpgrade>(err),
-                        }
-                    }
-                    ManagesieveYield::Read((handle, timeout)) => {
-                        let read = match answer.spare(handle) {
-                            Ok(spare) => host.read(handle, spare, timeout.or(read_timeout)),
-                            Err(err) => Err(err.into()),
-                        };
-
-                        match read {
-                            Ok(n) => answer.filled(handle, n),
-                            Err(err) => answer.fail::<NetRead>(err),
-                        }
-                    }
-                    ManagesieveYield::Write((handle, bytes)) => {
-                        let written = host.write(handle, &bytes);
-                        answer.reply(ManagesieveOutput::Write(written));
-                    }
-                },
+                    request: ManagesieveYield::Net(ask),
+                    answer,
+                } => host.answer(ask, answer),
                 PumpState::Complete(output) => break output,
             }
         }
     }
 }
 
+#[cfg(feature = "std")]
 impl fmt::Debug for ManagesieveClientStd {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ManagesieveClientStd")
@@ -652,16 +649,16 @@ impl fmt::Debug for ManagesieveClientStd {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "std"))]
 mod tests {
     use std::{
-        io::{Read, Write},
+        io::{ErrorKind, Read, Write},
         net::TcpListener,
         thread,
         time::Instant,
     };
 
-    use alloc::format;
+    use alloc::{format, string::ToString};
 
     use io_free::net::{NetEndpoint, NetError};
     use io_sasl::{
@@ -777,7 +774,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
 
         thread::spawn(move || {
-            let put = client.put_script(String::from("big"), alloc::vec![b'#'; 64 << 20]);
+            let put = client.script_put("big", &alloc::vec![b'#'; 64 << 20]);
             let _ = tx.send((put.map(|_| ()), client.noop(None).map(|_| ())));
         });
 
@@ -798,6 +795,70 @@ mod tests {
             matches!(next, Err(ManagesieveClientError::ConnectionLost)),
             "{next:?}"
         );
+    }
+
+    /// The std client holds the settings of network profile 0 only: session
+    /// options naming another fail the connect before any socket opens.
+    #[test]
+    fn a_profile_other_than_the_default_fails_the_connect_unopened() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let url = Url::parse(&format!("sieve://127.0.0.1:{port}")).unwrap();
+        let opts = ManagesieveClientStdConnectOptions {
+            proxy: Proxy::None,
+            session: ManagesieveSessionOpenOptions {
+                profile: NetProfile(3),
+                ..Default::default()
+            },
+            read_timeout: Some(Duration::from_millis(200)),
+            ..Default::default()
+        };
+        let err = ManagesieveClientStd::connect(&url, opts).unwrap_err();
+
+        assert!(
+            matches!(
+                err,
+                ManagesieveClientError::ProfileUnsupported(NetProfile(3))
+            ),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "ManageSieve network profile 3 unsupported: the std client connects with profile 0 only"
+        );
+        assert!(!err.is_connection_lost());
+
+        let accepted = listener.accept().map(|_| ());
+        assert!(
+            matches!(&accepted, Err(err) if err.kind() == ErrorKind::WouldBlock),
+            "{accepted:?}"
+        );
+    }
+
+    /// The vocabulary embeds io-free's whole network group, so the host
+    /// answers a close as it answers the commands, and the stream is gone
+    /// for the next one.
+    #[test]
+    fn a_connected_client_closes_its_stream_through_run() {
+        let (port, server) = serve(|stream| {
+            stream.write_all(b"OK\r\n").unwrap();
+        });
+
+        let mut client = connect_to(port, None);
+        let handle = client.handle();
+
+        client
+            .run(async move {
+                let close = IO.close(handle).await;
+                close.map_err(ManagesieveSessionOpenError::from)
+            })
+            .unwrap();
+        server.join().unwrap();
+
+        let err = client.noop(None).unwrap_err();
+        assert!(err.is_connection_lost(), "{err:?}");
     }
 
     /// A client built by `connect` runs its commands on the stream its
@@ -871,11 +932,11 @@ mod tests {
         });
 
         let mut client = connect_to(port, Some(Duration::from_millis(200)));
-        let err = client.list_scripts().unwrap_err();
+        let err = client.script_list().unwrap_err();
         assert!(format!("{err:?}").contains("TimedOut"), "{err:?}");
         assert!(err.is_connection_lost(), "{err:?}");
 
-        let deleted = client.delete_script(String::from("x"));
+        let deleted = client.script_delete("x");
         drop(client);
         server.join().unwrap();
 
@@ -973,7 +1034,7 @@ mod tests {
         });
 
         let mut client = connect_to(port, None);
-        let err = client.delete_script(String::from("x")).unwrap_err();
+        let err = client.script_delete("x").unwrap_err();
         assert!(!err.is_connection_lost(), "{err:?}");
 
         client.noop(None).unwrap();
@@ -1103,8 +1164,8 @@ mod tests {
         fn send<T: Send>(_: T) {}
 
         let mut client = Never;
-        send(client.list_scripts());
-        send(client.put_script(String::from("main"), Vec::new()));
+        send(client.script_list());
+        send(client.script_put("main", &[]));
         send(client.authenticate(
             Sasl::Anonymous(io_sasl::rfc4505::anonymous::SaslAnonymousCreds { message: None }),
             Default::default(),

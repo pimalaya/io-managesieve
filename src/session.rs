@@ -30,6 +30,7 @@
 //! use io_free::{
 //!     buffer::ReadBuffer,
 //!     io::Io,
+//!     net::NetYield,
 //!     pump::{Pump, PumpState},
 //! };
 //! use io_managesieve::{
@@ -67,14 +68,21 @@
 //! let (handle, data) = loop {
 //!     match pump.resume() {
 //!         PumpState::Yielded { request, answer } => match request {
-//!             ManagesieveYield::Connect(connect) => {
+//!             ManagesieveYield::Net(NetYield::Connect(connect)) => {
 //!                 todo!("open {connect:?}, reply its handle")
 //!             }
-//!             ManagesieveYield::TlsUpgrade(_) => todo!("upgrade the stream"),
-//!             ManagesieveYield::Read(_) => {
+//!             ManagesieveYield::Net(NetYield::TlsUpgrade(_)) => {
+//!                 todo!("upgrade the stream")
+//!             }
+//!             ManagesieveYield::Net(NetYield::Read(_)) => {
 //!                 todo!("read into the answer's spare bytes")
 //!             }
-//!             ManagesieveYield::Write(_) => todo!("write the bytes"),
+//!             ManagesieveYield::Net(NetYield::Write(_)) => {
+//!                 todo!("write the bytes")
+//!             }
+//!             ManagesieveYield::Net(NetYield::Close(_)) => {
+//!                 todo!("close the stream")
+//!             }
 //!         },
 //!         PumpState::Complete(output) => break output.unwrap(),
 //!     }

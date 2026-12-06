@@ -9,6 +9,7 @@ use core::time::Duration;
 #[cfg(feature = "scram")]
 use alloc::vec::Vec;
 
+use io_free::net::NetProfile;
 use io_sasl::mechanism::Sasl;
 #[cfg(feature = "scram")]
 use io_sasl::rfc5802::SaslScramCreds;
@@ -64,16 +65,16 @@ pub struct ManagesieveClientStdConnectOptions {
     pub session: ManagesieveSessionOpenOptions,
     /// How long a read waits for the server, `None` waiting for ever.
     ///
-    /// Defaults to [`MANAGESIEVE_READ_TIMEOUT`]: a server gone silent
-    /// mid-response, or a connection a middle-box dropped, fails the read
-    /// rather than blocking it, and loses the connection. It bounds the
-    /// connect too, through a proxy or not, the TLS handshake of the
-    /// connect or of an upgrade, and each write to a server not reading,
-    /// as the connect and write timeouts of pimalaya-stream's
-    /// [`NetHost`]. Each socket operation has the whole timeout (the TCP
-    /// connect to each resolved address, each handshake read or write),
-    /// not the connect as a whole. The name resolution and the connect of
-    /// a Unix-domain socket wait for ever.
+    /// Defaults to [`MANAGESIEVE_READ_TIMEOUT`], the read timeout of the
+    /// client's [`NetHost`]: a server gone silent mid-response, or a
+    /// connection a middle-box dropped, fails the read rather than
+    /// blocking it, and loses the connection. It bounds the connect too,
+    /// through a proxy or not, the TLS handshake of the connect or of an
+    /// upgrade, and each write to a server not reading, as the connect and
+    /// write timeouts of the host. Each socket operation has the whole
+    /// timeout (the TCP connect to each resolved address, each handshake
+    /// read or write), not the connect as a whole. The name resolution and
+    /// the connect of a Unix-domain socket wait for ever.
     pub read_timeout: Option<Duration>,
 }
 
@@ -107,6 +108,11 @@ impl ManagesieveClientStd {
     /// the handle the session opened. A caller on another runtime pumps
     /// the same coroutine with its own sockets.
     ///
+    /// The host holds the TLS and proxy options as network profile 0,
+    /// its only one: session options naming another fail with
+    /// [`ManagesieveClientError::ProfileUnsupported`] before any
+    /// connection.
+    ///
     /// Returns the client and the capabilities the server last reported.
     pub fn connect(
         url: &Url,
@@ -120,6 +126,10 @@ impl ManagesieveClientStd {
             read_timeout,
         } = opts;
 
+        if session.profile != NetProfile::default() {
+            return Err(ManagesieveClientError::ProfileUnsupported(session.profile));
+        }
+
         if session.alpn.is_empty() {
             session.alpn = tls.rustls.alpn.clone();
         } else if !tls.rustls.alpn.is_empty() && tls.rustls.alpn != session.alpn {
@@ -132,10 +142,10 @@ impl ManagesieveClientStd {
         let transport = ManagesieveSessionTransport::from_url(url)?;
         let sasl = sasl.map(with_client_nonce);
         let mut host = NetHost::new(tls, proxy);
+        host.set_read_timeout(read_timeout);
         host.set_connect_timeout(read_timeout);
         host.set_write_timeout(read_timeout);
         let mut client = Self::with_host(host, HANDLE);
-        client.read_timeout = read_timeout;
         let capabilities = client.session_open(&transport, sasl, session)?;
 
         Ok((client, capabilities))

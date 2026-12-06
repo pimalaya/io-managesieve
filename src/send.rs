@@ -246,7 +246,7 @@ mod tests {
     use io_free::{
         buffer::ReadBuffer,
         io::Io,
-        net::NetError,
+        net::{NetError, NetYield},
         pump::{Pump, PumpState},
     };
 
@@ -434,7 +434,7 @@ mod tests {
         loop {
             match pump.resume() {
                 PumpState::Yielded {
-                    request: ManagesieveYield::Read((handle, _)),
+                    request: ManagesieveYield::Net(NetYield::Read((handle, _))),
                     mut answer,
                 } => {
                     let bytes = reads.next().copied().unwrap_or_default();

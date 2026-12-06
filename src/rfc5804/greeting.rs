@@ -30,7 +30,7 @@
 //! use io_free::{
 //!     buffer::ReadBuffer,
 //!     io::Io,
-//!     net::Handle,
+//!     net::{Handle, NetOutput, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
 //! use io_managesieve::{
@@ -52,11 +52,12 @@
 //!             request,
 //!             mut answer,
 //!         } => match request {
-//!             ManagesieveYield::Write((_, bytes)) => {
+//!             ManagesieveYield::Net(NetYield::Write((_, bytes))) => {
 //!                 stream.write_all(&bytes).unwrap();
-//!                 answer.reply(ManagesieveOutput::Write(Ok(())));
+//!                 let written = NetOutput::Write(Ok(()));
+//!                 answer.reply(ManagesieveOutput::Net(written));
 //!             }
-//!             ManagesieveYield::Read((handle, _)) => {
+//!             ManagesieveYield::Net(NetYield::Read((handle, _))) => {
 //!                 let spare = answer.spare(handle).unwrap();
 //!                 let n = stream.read(spare).unwrap();
 //!                 answer.filled(handle, n);
@@ -188,6 +189,20 @@ mod tests {
         assert!(matches!(
             err,
             ManagesieveGreetingGetError::Send(ManagesieveCommandSendError::Eof)
+        ));
+    }
+
+    /// A server sending capability lines for ever never completes its
+    /// greeting: the reader stops at the bound rather than reading on.
+    #[test]
+    fn an_endless_greeting_returns_a_too_large_error() {
+        let line = b"\"SIEVE\" \"fileinto vacation\"\r\n";
+        let steps = [ReadForever(line)];
+        let err = script(managesieve_greeting_get(IO, HANDLE), &steps).unwrap_err();
+
+        assert!(matches!(
+            err,
+            ManagesieveGreetingGetError::Send(ManagesieveCommandSendError::ResponseTooLarge)
         ));
     }
 }

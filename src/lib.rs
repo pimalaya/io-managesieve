@@ -20,12 +20,12 @@
 //! ## Features
 //!
 //! The response vocabulary ([`rfc5804::response`]) is always compiled.
-//! `client`, on by default, adds the coroutines, the session and the
-//! command modules, with base64, io-free, io-sasl, log and secrecy;
-//! `scram` and `cram-md5` add their SASL mechanisms to it, and `url` the
-//! session's URL reading. `std`, on by default, adds the blocking client
-//! on pimalaya-stream's network host. The crate picks no TLS provider:
-//! the application enables one on pimalaya-stream.
+//! `client`, on by default, adds the coroutines, the session, the command
+//! modules and the client traits, with base64, io-free, io-sasl, log and
+//! secrecy; `scram` and `cram-md5` add their SASL mechanisms to it, and
+//! `url` the session's URL reading. `std`, on by default, adds the
+//! blocking client on pimalaya-stream's network host. The crate picks no
+//! TLS provider: the application enables one on pimalaya-stream.
 //!
 //! ## The coroutine contract
 //!
@@ -108,8 +108,8 @@ extern crate alloc;
 #[cfg(feature = "std")]
 extern crate std;
 
-#[cfg(feature = "std")]
-#[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+#[cfg(feature = "client")]
+#[cfg_attr(docsrs, doc(cfg(feature = "client")))]
 pub mod client;
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]

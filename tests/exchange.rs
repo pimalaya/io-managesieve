@@ -95,30 +95,26 @@ fn a_whole_script_lifecycle_runs_over_one_connection() {
     };
 
     client.authenticate(plain(), opts).unwrap();
-    client
-        .have_space("main".into(), SCRIPT.len() as u32)
-        .unwrap();
+    client.have_space("main", SCRIPT.len() as u32).unwrap();
 
-    let warnings = client.put_script("main".into(), SCRIPT.to_vec()).unwrap();
+    let warnings = client.script_put("main", SCRIPT).unwrap();
     assert_eq!(warnings.unwrap(), "line 1: nothing is filed");
 
-    let scripts = client.list_scripts().unwrap();
+    let scripts = client.script_list().unwrap();
     assert_eq!(scripts.len(), 2);
     assert_eq!(scripts[0].name, "main");
     assert!(!scripts[0].active);
     assert_eq!(scripts[1].name, "summer\n");
     assert!(scripts[1].active);
 
-    assert_eq!(client.get_script("main".into()).unwrap(), SCRIPT);
+    assert_eq!(client.script_get("main").unwrap(), SCRIPT);
 
-    client.activate_script(Some("main".into())).unwrap();
-    client.activate_script(None).unwrap();
-    client
-        .rename_script("main".into(), "backup".into())
-        .unwrap();
-    client.delete_script("backup".into()).unwrap();
+    client.script_activate(Some("main")).unwrap();
+    client.script_activate(None).unwrap();
+    client.script_rename("main", "backup").unwrap();
+    client.script_delete("backup").unwrap();
 
-    let tag = client.noop(Some("sync-1".into())).unwrap();
+    let tag = client.noop(Some("sync-1")).unwrap();
     assert_eq!(tag.unwrap(), "sync-1");
 
     client.logout().unwrap();
@@ -145,18 +141,16 @@ fn a_rejection_carries_its_response_code_all_the_way_up() {
         ),
     ]);
 
-    let err = client.delete_script("main".into()).unwrap_err();
+    let err = client.script_delete("main").unwrap_err();
     assert_eq!(
         err.to_string(),
         "ManageSieve DELETESCRIPT failed: NO (ACTIVE) You may not delete an active script"
     );
 
-    let err = client
-        .check_script(b"InvalidSieveCommand\n".to_vec())
-        .unwrap_err();
+    let err = client.script_check(b"InvalidSieveCommand\n").unwrap_err();
     assert!(err.to_string().contains("line 1: Syntax error"));
 
-    let response = client.raw(b"DELETESCRIPT \"main\"".to_vec()).unwrap();
+    let response = client.raw(b"DELETESCRIPT \"main\"").unwrap();
     assert_eq!(response.completion.status, ManagesieveStatus::No);
     assert_eq!(
         response.completion.code,

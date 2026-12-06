@@ -29,7 +29,7 @@ The response parser is one pass rather than `is_complete` then `parse`. Finding 
 
 ## Feature matrix
 
-`client` gates the coroutines on io-free, the blessed exception. `std` gates the client traits and the std-blocking client on pimalaya-stream's `NetHost`, and pulls `url` and `rand`, the last for the SCRAM client nonce `connect` draws when the caller gave none. No feature picks a TLS provider: the application enables one on pimalaya-stream.
+`client` gates the coroutines on io-free, the blessed exception, and the client traits, which a host of its own implements without std. `std` gates the std-blocking client on pimalaya-stream's `NetHost`, and pulls `url` and `rand`, the last for the SCRAM client nonce `connect` draws when the caller gave none. No feature picks a TLS provider: the application enables one on pimalaya-stream.
 
 `scram` pulls the crypto crates the SCRAM exchange needs and no randomness: the coroutines take the nonce with the credentials, so the coroutines with `scram` build without `rand` and without std. It enables both io-sasl SCRAM features rather than one: RFC 5804 section 2.1 tells client implementations to implement SCRAM-SHA-1, so a default build carrying only the SHA-2 profiles would not conform.
 

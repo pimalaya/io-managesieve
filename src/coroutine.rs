@@ -10,7 +10,9 @@
 //! [`vocab!`](io_free::vocab!) and holding the network requests.
 //!
 //! ManageSieve has no command tags, so the coroutines ask nothing but
-//! bytes, and a connection and its TLS upgrade for the session. Each
+//! bytes, and a connection and its TLS upgrade for the session.
+//! [`Managesieve`] embeds io-free's whole network group, which
+//! pimalaya-stream's `NetHost::answer` answers in one arm. Each
 //! vocabulary they run over compiles a copy of them, in the crate picking
 //! it: a binary driving ManageSieve over [`Managesieve`] (as the blocking
 //! client does) and over a vocabulary of its own keeps the session on
@@ -39,9 +41,6 @@ impl<V: ManagesieveIo + Yields<NetConnect> + Yields<NetTlsUpgrade>> ManagesieveS
 
 vocab! {
     Managesieve, ManagesieveYield, ManagesieveOutput {
-        Read(NetRead),
-        Write(NetWrite),
-        Connect(NetConnect),
-        TlsUpgrade(NetTlsUpgrade),
+        Net(group io_free::net_group),
     }
 }
