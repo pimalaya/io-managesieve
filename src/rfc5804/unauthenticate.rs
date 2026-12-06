@@ -64,11 +64,12 @@
 //! };
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::vec::Vec;
 
 use io_free::{io::Io, net::Handle};
 use log::debug;
-use thiserror::Error;
 
 use crate::{coroutine::ManagesieveIo, rfc5804::response::ManagesieveCompletion, send::*};
 
@@ -85,15 +86,39 @@ impl From<ManagesieveUnauthenticateCommand> for Vec<u8> {
 }
 
 /// Failure causes during the ManageSieve UNAUTHENTICATE exchange.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ManagesieveUnauthenticateError {
     /// The server refused the command, meaning it does not carry the
     /// extension or the session was not authenticated to begin with.
-    #[error("ManageSieve UNAUTHENTICATE failed: {0}")]
     Rejected(ManagesieveCompletion),
     /// The underlying command exchange failed.
-    #[error("ManageSieve UNAUTHENTICATE failed: {0}")]
-    Send(#[from] ManagesieveCommandSendError),
+    Send(ManagesieveCommandSendError),
+}
+
+impl fmt::Display for ManagesieveUnauthenticateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(completion) => {
+                write!(f, "ManageSieve UNAUTHENTICATE failed: {completion}")
+            }
+            Self::Send(_) => f.write_str("ManageSieve UNAUTHENTICATE failed"),
+        }
+    }
+}
+
+impl Error for ManagesieveUnauthenticateError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ManagesieveCommandSendError> for ManagesieveUnauthenticateError {
+    fn from(err: ManagesieveCommandSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Sends `UNAUTHENTICATE` and reads its OK.

@@ -68,6 +68,8 @@
 //! };
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{
     format,
     string::{String, ToString},
@@ -76,7 +78,6 @@ use alloc::{
 
 use io_free::{io::Io, net::Handle};
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::ManagesieveIo, rfc5804::response::ManagesieveCompletion, send::*, utils::string,
@@ -104,14 +105,36 @@ impl From<ManagesieveHaveSpaceCommand> for Vec<u8> {
 }
 
 /// Failure causes during the ManageSieve HAVESPACE exchange.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ManagesieveHaveSpaceError {
     /// The script would not fit, or the server refused the question.
-    #[error("ManageSieve HAVESPACE failed: {0}")]
     Rejected(ManagesieveCompletion),
     /// The underlying command exchange failed.
-    #[error("ManageSieve HAVESPACE failed: {0}")]
-    Send(#[from] ManagesieveCommandSendError),
+    Send(ManagesieveCommandSendError),
+}
+
+impl fmt::Display for ManagesieveHaveSpaceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(completion) => write!(f, "ManageSieve HAVESPACE failed: {completion}"),
+            Self::Send(_) => f.write_str("ManageSieve HAVESPACE failed"),
+        }
+    }
+}
+
+impl Error for ManagesieveHaveSpaceError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ManagesieveCommandSendError> for ManagesieveHaveSpaceError {
+    fn from(err: ManagesieveCommandSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Sends `HAVESPACE`, asking whether a script of `size` octets would fit

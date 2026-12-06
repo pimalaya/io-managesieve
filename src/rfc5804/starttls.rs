@@ -69,11 +69,12 @@
 //! };
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::vec::Vec;
 
 use io_free::{io::Io, net::Handle};
 use log::debug;
-use thiserror::Error;
 
 use crate::{coroutine::ManagesieveIo, rfc5804::response::ManagesieveCompletion, send::*};
 
@@ -90,10 +91,9 @@ impl From<ManagesieveStartTlsCommand> for Vec<u8> {
 }
 
 /// Failure causes during the ManageSieve STARTTLS exchange.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ManagesieveStartTlsError {
     /// The server refused the upgrade.
-    #[error("ManageSieve STARTTLS failed: {0}")]
     Rejected(ManagesieveCompletion),
     /// The server sent bytes past the OK.
     ///
@@ -101,11 +101,36 @@ pub enum ManagesieveStartTlsError {
     /// handshake completes, so their presence means an attacker
     /// injected commands the server would replay inside the TLS
     /// session. The upgrade is refused rather than performed.
-    #[error("ManageSieve STARTTLS reply carried trailing bytes: refusing the TLS upgrade")]
     Injection,
     /// The underlying command exchange failed.
-    #[error("ManageSieve STARTTLS failed: {0}")]
-    Send(#[from] ManagesieveCommandSendError),
+    Send(ManagesieveCommandSendError),
+}
+
+impl fmt::Display for ManagesieveStartTlsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(completion) => write!(f, "ManageSieve STARTTLS failed: {completion}"),
+            Self::Injection => f.write_str(
+                "ManageSieve STARTTLS reply carried trailing bytes: refusing the TLS upgrade",
+            ),
+            Self::Send(_) => f.write_str("ManageSieve STARTTLS failed"),
+        }
+    }
+}
+
+impl Error for ManagesieveStartTlsError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ManagesieveCommandSendError> for ManagesieveStartTlsError {
+    fn from(err: ManagesieveCommandSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Sends `STARTTLS` and reads its OK, failing with

@@ -72,6 +72,8 @@
 //! println!("{warnings:?}");
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -79,7 +81,6 @@ use alloc::{
 
 use io_free::{io::Io, net::Handle};
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::ManagesieveIo,
@@ -112,15 +113,37 @@ impl From<ManagesieveScriptPutCommand> for Vec<u8> {
 }
 
 /// Failure causes during the ManageSieve PUTSCRIPT exchange.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ManagesieveScriptPutError {
     /// The server refused the script, whether for a syntax error or a
     /// quota.
-    #[error("ManageSieve PUTSCRIPT failed: {0}")]
     Rejected(ManagesieveCompletion),
     /// The underlying command exchange failed.
-    #[error("ManageSieve PUTSCRIPT failed: {0}")]
-    Send(#[from] ManagesieveCommandSendError),
+    Send(ManagesieveCommandSendError),
+}
+
+impl fmt::Display for ManagesieveScriptPutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(completion) => write!(f, "ManageSieve PUTSCRIPT failed: {completion}"),
+            Self::Send(_) => f.write_str("ManageSieve PUTSCRIPT failed"),
+        }
+    }
+}
+
+impl Error for ManagesieveScriptPutError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ManagesieveCommandSendError> for ManagesieveScriptPutError {
+    fn from(err: ManagesieveCommandSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Sends `PUTSCRIPT`, storing `script` under `name`, and returns the

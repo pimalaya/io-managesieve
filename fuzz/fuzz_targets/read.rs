@@ -29,7 +29,7 @@ use arbitrary::Arbitrary;
 use io_free::{
     buffer::{HostBuffers, ReadBuffer},
     io::Io,
-    net::Handle,
+    net::{Handle, NetOutput, NetYield},
     pump::{Pump, PumpState},
 };
 use io_managesieve::{
@@ -136,7 +136,7 @@ fn check_response_read(reads: &[&[u8]]) {
 
         match state {
             PumpState::Yielded {
-                request: ManagesieveYield::Read((handle, _)),
+                request: ManagesieveYield::Net(NetYield::Read((handle, _))),
                 mut answer,
             } => {
                 assert!(!eof, "asks for a read after EOF");
@@ -204,11 +204,11 @@ fn check_authenticate(reads: &[&[u8]]) {
 
         match state {
             PumpState::Yielded {
-                request: ManagesieveYield::Write(_),
+                request: ManagesieveYield::Net(NetYield::Write(_)),
                 answer,
-            } => answer.reply(ManagesieveOutput::Write(Ok(()))),
+            } => answer.reply(ManagesieveOutput::Net(NetOutput::Write(Ok(())))),
             PumpState::Yielded {
-                request: ManagesieveYield::Read((handle, _)),
+                request: ManagesieveYield::Net(NetYield::Read((handle, _))),
                 mut answer,
             } => {
                 assert!(!eof, "asks for a read after EOF");

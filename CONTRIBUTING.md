@@ -17,13 +17,7 @@ io-imap and io-smtp carry one module per SASL mechanism. This crate carries one,
 
 Adding a mechanism to io-sasl therefore adds one arm to the private `Mechanism` enum, one arm to its `resume`, and one variant to `ManagesieveAuthenticateError`. A mechanism whose exchange is not the standard challenge-response, which today means the two Kerberos relays, is refused by name instead: framing one takes a yield vocabulary this coroutine does not have, and pretending otherwise would send the caller's own token where the server's challenge belongs.
 
-## Deviations from io-imap and io-smtp
-
-Three, each with a reason worth keeping:
-
-A coroutine refuses trailing bytes rather than handing them back. `SmtpStartTls` returns whatever arrived past the `220` and leaves the caller to check it; `ManagesieveStartTls` and `ManagesieveGreetingGet` fail instead. Nothing legitimate follows either response, the caller is about to open a TLS session those bytes would be replayed inside, and a returned `Vec<u8>` is something a caller can ignore.
-
-The session refuses cleartext credentials by default. RFC 5804 section 5 asks implementations to carry a configuration where a mechanism vulnerable to passive eavesdropping cannot run without an encryption layer, and this is that configuration; `ManagesieveSessionOpenOptions::allow_cleartext_auth` opts out. PLAIN, LOGIN, OAUTHBEARER and XOAUTH2 are the four mechanisms it covers, being the ones that hand an observer something replayable.
+## Deviation from io-imap and io-smtp
 
 The response parser is one pass rather than `is_complete` then `parse`. Finding where a response ends means walking its literals, which is the same walk as reading its tokens, so `ManagesieveResponse::parse` answers `None` while the response is incomplete and returns the response plus the bytes it consumed once it is. The coroutines do not call it: they keep that walk where the last read left it and take one logical line at a time, so a byte is searched, lexed and copied once however a peer splits its response over the reads.
 

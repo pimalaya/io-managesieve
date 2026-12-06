@@ -209,6 +209,8 @@ fn scram_runs_its_whole_exchange_and_verifies_the_server() {
 #[cfg(feature = "scram")]
 #[test]
 fn scram_refuses_an_exchange_that_ended_before_it_verified_anything() {
+    use std::error::Error;
+
     use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
 
     const CLIENT_FIRST: &str = "biwsbj11c2VyLHI9ck9wck5HZndFYmVSV2diTkVrcU8=";
@@ -234,7 +236,15 @@ fn scram_refuses_an_exchange_that_ended_before_it_verified_anything() {
         .authenticate(Sasl::ScramSha256(creds), opts)
         .unwrap_err();
 
-    assert!(err.to_string().contains("server signature"));
+    let mut level: Option<&dyn Error> = Some(&err);
+    let mut named = false;
+
+    while let Some(err) = level {
+        named |= err.to_string().contains("server signature");
+        level = err.source();
+    }
+
+    assert!(named, "{err:?}");
 
     server.join().unwrap();
 }

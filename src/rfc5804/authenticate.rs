@@ -118,6 +118,8 @@
 //! }
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{boxed::Box, vec::Vec};
 
 use base64::{Engine, engine::general_purpose::STANDARD as base64};
@@ -142,7 +144,6 @@ use io_sasl::{
 };
 use log::debug;
 use secrecy::{ExposeSecret, SecretBox};
-use thiserror::Error;
 
 use crate::{
     coroutine::ManagesieveIo,
@@ -254,11 +255,10 @@ impl ManagesieveAuthenticateOptions {
 }
 
 /// Failure causes during the ManageSieve AUTHENTICATE exchange.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum ManagesieveAuthenticateError {
     /// The server refused the exchange, AUTH-TOO-WEAK, ENCRYPT-NEEDED
     /// and TRANSITION-NEEDED being the codes to expect.
-    #[error("ManageSieve AUTHENTICATE failed: {0}")]
     Rejected(ManagesieveCompletion),
     /// Credentials were given for a mechanism this crate does not
     /// frame.
@@ -268,67 +268,180 @@ pub enum ManagesieveAuthenticateError {
     /// context produced rather than with what the server sent, which
     /// takes a yield vocabulary this coroutine does not have. They are
     /// named rather than silently skipped.
-    #[error("ManageSieve AUTHENTICATE failed: {} mechanism is not supported by this crate", .0.as_str())]
     UnsupportedMechanism(SaslMechanism),
     /// The server answered OK before the mechanism sent anything, or,
     /// for a mechanism speaking second, before the challenge it answers.
-    #[error("ManageSieve AUTHENTICATE failed: server returned OK before the mechanism could send")]
     UnexpectedOk,
     /// A challenge line was not one string.
     ///
     /// The exchange ends without answering it, the server waiting for a
     /// client response: the stream is out of step.
-    #[error("ManageSieve AUTHENTICATE failed: malformed server challenge")]
     InvalidChallenge,
     /// The exchange was cancelled after `failure`, and the cancellation
     /// was not written, or its reply not read whole: the stream is out of
     /// step.
-    #[error("{failure}, and the cancellation failed: {cause}")]
     CancelFailed {
         /// Why the mechanism refused what the server said.
         failure: Box<ManagesieveAuthenticateError>,
         /// Why the cancellation failed.
-        #[source]
         cause: ManagesieveCommandSendError,
     },
     /// A challenge or a final SASL response was not valid base64.
-    #[error("ManageSieve AUTHENTICATE failed: invalid base64 in server challenge")]
     InvalidBase64,
     /// The SASL ANONYMOUS mechanism failed.
-    #[error("ManageSieve AUTHENTICATE failed: {0}")]
-    Anonymous(#[from] SaslAnonymousError),
+    Anonymous(SaslAnonymousError),
     /// The SASL CRAM-MD5 mechanism failed.
     #[cfg(feature = "cram-md5")]
-    #[error("ManageSieve AUTHENTICATE failed: {0}")]
-    CramMd5(#[from] SaslCramMd5Error),
+    CramMd5(SaslCramMd5Error),
     /// The SASL EXTERNAL mechanism failed.
-    #[error("ManageSieve AUTHENTICATE failed: {0}")]
-    External(#[from] SaslExternalError),
+    External(SaslExternalError),
     /// The SASL LOGIN mechanism failed.
-    #[error("ManageSieve AUTHENTICATE failed: {0}")]
-    Login(#[from] SaslLoginError),
+    Login(SaslLoginError),
     /// The SASL PLAIN mechanism failed.
-    #[error("ManageSieve AUTHENTICATE failed: {0}")]
-    Plain(#[from] SaslPlainError),
+    Plain(SaslPlainError),
     /// The SASL OAUTHBEARER mechanism failed.
-    #[error("ManageSieve AUTHENTICATE failed: {0}")]
-    Oauthbearer(#[from] SaslOauthbearerError),
+    Oauthbearer(SaslOauthbearerError),
     /// The SASL XOAUTH2 mechanism failed.
-    #[error("ManageSieve AUTHENTICATE failed: {0}")]
-    Xoauth2(#[from] SaslXoauth2Error),
+    Xoauth2(SaslXoauth2Error),
     /// A SASL SCRAM profile failed.
     #[cfg(feature = "scram")]
-    #[error("ManageSieve AUTHENTICATE failed: {0}")]
-    Scram(#[from] SaslScramError),
+    Scram(SaslScramError),
     /// The follow-up CAPABILITY command failed.
-    #[error(transparent)]
-    Capability(#[from] ManagesieveCapabilityGetError),
+    Capability(ManagesieveCapabilityGetError),
     /// The response could not be parsed.
-    #[error("ManageSieve AUTHENTICATE failed: {0}")]
-    ParseResponse(#[from] ManagesieveResponseParseError),
+    ParseResponse(ManagesieveResponseParseError),
     /// The underlying exchange failed.
-    #[error("ManageSieve AUTHENTICATE failed: {0}")]
-    Send(#[from] ManagesieveCommandSendError),
+    Send(ManagesieveCommandSendError),
+}
+
+impl fmt::Display for ManagesieveAuthenticateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(completion) => {
+                write!(f, "ManageSieve AUTHENTICATE failed: {completion}")
+            }
+            Self::UnsupportedMechanism(mechanism) => write!(
+                f,
+                "ManageSieve AUTHENTICATE failed: {} mechanism is not supported by this crate",
+                mechanism.as_str()
+            ),
+            Self::UnexpectedOk => f.write_str(
+                "ManageSieve AUTHENTICATE failed: server returned OK before the mechanism could send",
+            ),
+            Self::InvalidChallenge => {
+                f.write_str("ManageSieve AUTHENTICATE failed: malformed server challenge")
+            }
+            Self::CancelFailed { failure, .. } => {
+                write!(f, "{failure}, and the cancellation failed")
+            }
+            Self::InvalidBase64 => {
+                f.write_str("ManageSieve AUTHENTICATE failed: invalid base64 in server challenge")
+            }
+            Self::Capability(err) => fmt::Display::fmt(err, f),
+            Self::Anonymous(_)
+            | Self::External(_)
+            | Self::Login(_)
+            | Self::Plain(_)
+            | Self::Oauthbearer(_)
+            | Self::Xoauth2(_)
+            | Self::ParseResponse(_)
+            | Self::Send(_) => f.write_str("ManageSieve AUTHENTICATE failed"),
+            #[cfg(feature = "cram-md5")]
+            Self::CramMd5(_) => f.write_str("ManageSieve AUTHENTICATE failed"),
+            #[cfg(feature = "scram")]
+            Self::Scram(_) => f.write_str("ManageSieve AUTHENTICATE failed"),
+        }
+    }
+}
+
+impl Error for ManagesieveAuthenticateError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::CancelFailed { cause: err, .. } => Some(err),
+            Self::Anonymous(err) => Some(err),
+            #[cfg(feature = "cram-md5")]
+            Self::CramMd5(err) => Some(err),
+            Self::External(err) => Some(err),
+            Self::Login(err) => Some(err),
+            Self::Plain(err) => Some(err),
+            Self::Oauthbearer(err) => Some(err),
+            Self::Xoauth2(err) => Some(err),
+            #[cfg(feature = "scram")]
+            Self::Scram(err) => Some(err),
+            Self::Capability(err) => err.source(),
+            Self::ParseResponse(err) => Some(err),
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<SaslAnonymousError> for ManagesieveAuthenticateError {
+    fn from(err: SaslAnonymousError) -> Self {
+        Self::Anonymous(err)
+    }
+}
+
+#[cfg(feature = "cram-md5")]
+impl From<SaslCramMd5Error> for ManagesieveAuthenticateError {
+    fn from(err: SaslCramMd5Error) -> Self {
+        Self::CramMd5(err)
+    }
+}
+
+impl From<SaslExternalError> for ManagesieveAuthenticateError {
+    fn from(err: SaslExternalError) -> Self {
+        Self::External(err)
+    }
+}
+
+impl From<SaslLoginError> for ManagesieveAuthenticateError {
+    fn from(err: SaslLoginError) -> Self {
+        Self::Login(err)
+    }
+}
+
+impl From<SaslPlainError> for ManagesieveAuthenticateError {
+    fn from(err: SaslPlainError) -> Self {
+        Self::Plain(err)
+    }
+}
+
+impl From<SaslOauthbearerError> for ManagesieveAuthenticateError {
+    fn from(err: SaslOauthbearerError) -> Self {
+        Self::Oauthbearer(err)
+    }
+}
+
+impl From<SaslXoauth2Error> for ManagesieveAuthenticateError {
+    fn from(err: SaslXoauth2Error) -> Self {
+        Self::Xoauth2(err)
+    }
+}
+
+#[cfg(feature = "scram")]
+impl From<SaslScramError> for ManagesieveAuthenticateError {
+    fn from(err: SaslScramError) -> Self {
+        Self::Scram(err)
+    }
+}
+
+impl From<ManagesieveCapabilityGetError> for ManagesieveAuthenticateError {
+    fn from(err: ManagesieveCapabilityGetError) -> Self {
+        Self::Capability(err)
+    }
+}
+
+impl From<ManagesieveResponseParseError> for ManagesieveAuthenticateError {
+    fn from(err: ManagesieveResponseParseError) -> Self {
+        Self::ParseResponse(err)
+    }
+}
+
+impl From<ManagesieveCommandSendError> for ManagesieveAuthenticateError {
+    fn from(err: ManagesieveCommandSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Runs the AUTHENTICATE exchange of the mechanism `sasl` describes.
@@ -614,9 +727,13 @@ fn step<E>(state: SaslCoroutineState<SaslYield, Result<(), E>>) -> Result<Option
 
 #[cfg(test)]
 mod tests {
-    use core::future::Future;
+    use core::{error::Error, future::Future};
 
-    use alloc::{format, string::String};
+    use alloc::{
+        format,
+        string::{String, ToString},
+        vec::Vec,
+    };
 
     use io_free::io::Io;
     use io_sasl::{
@@ -787,6 +904,35 @@ mod tests {
             err,
             ManagesieveAuthenticateError::Plain(SaslPlainError::UnexpectedChallenge)
         ));
+    }
+
+    /// A failed cancellation names the failure it followed and returns
+    /// why it failed as its source, printing neither twice.
+    #[test]
+    fn an_unanswered_cancellation_says_each_level_once() {
+        let steps = [
+            Write(AUTH_PLAIN),
+            Read(b"\"\"\r\n"),
+            Write(b"\"*\"\r\n"),
+            Read(b""),
+        ];
+        let err = script(auth(plain(), inline()), &steps).unwrap_err();
+
+        let mut chain = Vec::new();
+        let mut level: Option<&dyn Error> = Some(&err);
+
+        while let Some(err) = level {
+            chain.push(err.to_string());
+            level = err.source();
+        }
+
+        assert_eq!(
+            chain,
+            [
+                "ManageSieve AUTHENTICATE failed, and the cancellation failed",
+                "Reached unexpected EOF on ManageSieve stream",
+            ]
+        );
     }
 
     /// A connection dying under the cancellation still reports the

@@ -18,11 +18,9 @@
 //! [RFC 5804 section 1.1]: https://www.rfc-editor.org/rfc/rfc5804#section-1.1
 //! [RFC 5804 section 1.3]: https://www.rfc-editor.org/rfc/rfc5804#section-1.3
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{string::String, vec::Vec};
-
-use thiserror::Error;
 
 use crate::utils::{Token, scan_line};
 
@@ -36,38 +34,67 @@ use crate::utils::{Token, scan_line};
 pub const MAX_LITERAL: usize = 8 * 1024 * 1024;
 
 /// Failure causes while parsing a ManageSieve response.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ManagesieveResponseParseError {
     /// A logical line carried no token at all.
-    #[error("Parse ManageSieve response error: empty response line")]
     EmptyLine,
     /// A byte turned up where no token can start.
-    #[error("Parse ManageSieve response error: unexpected byte {0:#04x}")]
     UnexpectedByte(u8),
     /// A quoted string ran to the end of its line without closing.
-    #[error("Parse ManageSieve response error: unterminated quoted string")]
     UnterminatedQuoted,
     /// A backslash escaped something other than the two
     /// QUOTED-SPECIALS.
-    #[error("Parse ManageSieve response error: invalid escape byte {:#04x}", .0)]
     InvalidEscape(u8),
     /// A literal marker was not `{size}` or `{size+}`.
-    #[error("Parse ManageSieve response error: invalid literal marker")]
     InvalidLiteralMarker,
     /// A literal announced more octets than this crate reads.
-    #[error("Parse ManageSieve response error: literal of {0} bytes exceeds {MAX_LITERAL}")]
     LiteralTooLarge(usize),
     /// A completion line opened with something other than OK, NO or
     /// BYE.
-    #[error("Parse ManageSieve response error: unknown completion status `{0}`")]
     UnknownStatus(String),
     /// A response code opened but never closed.
-    #[error("Parse ManageSieve response error: unterminated response code")]
     UnterminatedResponseCode,
     /// A response code held no name.
-    #[error("Parse ManageSieve response error: empty response code")]
     EmptyResponseCode,
 }
+
+impl fmt::Display for ManagesieveResponseParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyLine => f.write_str("Parse ManageSieve response error: empty response line"),
+            Self::UnexpectedByte(byte) => write!(
+                f,
+                "Parse ManageSieve response error: unexpected byte {byte:#04x}"
+            ),
+            Self::UnterminatedQuoted => {
+                f.write_str("Parse ManageSieve response error: unterminated quoted string")
+            }
+            Self::InvalidEscape(byte) => write!(
+                f,
+                "Parse ManageSieve response error: invalid escape byte {byte:#04x}"
+            ),
+            Self::InvalidLiteralMarker => {
+                f.write_str("Parse ManageSieve response error: invalid literal marker")
+            }
+            Self::LiteralTooLarge(len) => write!(
+                f,
+                "Parse ManageSieve response error: literal of {len} bytes exceeds {MAX_LITERAL}"
+            ),
+            Self::UnknownStatus(text) => write!(
+                f,
+                "Parse ManageSieve response error: unknown completion status `{text}`"
+            ),
+            Self::UnterminatedResponseCode => {
+                f.write_str("Parse ManageSieve response error: unterminated response code")
+            }
+            Self::EmptyResponseCode => {
+                f.write_str("Parse ManageSieve response error: empty response code")
+            }
+        }
+    }
+}
+
+impl Error for ManagesieveResponseParseError {}
 
 /// The completion status ending a ManageSieve response.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

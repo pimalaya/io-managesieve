@@ -91,6 +91,8 @@
 //! println!("{handle:?}: {}", data.capabilities);
 //! ```
 
+use core::{error::Error, fmt};
+
 #[cfg(feature = "url")]
 use alloc::{format, string::ToString};
 use alloc::{string::String, vec::Vec};
@@ -103,7 +105,6 @@ use io_sasl::mechanism::{Sasl, SaslMechanism};
 #[cfg(feature = "scram")]
 use io_sasl::rfc5802::SaslScramOptions;
 use log::debug;
-use thiserror::Error;
 #[cfg(feature = "url")]
 use url::{Host, Url};
 
@@ -119,20 +120,17 @@ use crate::{
 pub const DEFAULT_PORT: u16 = 4190;
 
 /// Failure causes while opening a ManageSieve session.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum ManagesieveSessionOpenError {
     /// STARTTLS was requested on a transport that is already TLS.
-    #[error("STARTTLS requested on an already-encrypted transport: TLS is active")]
     StartTlsOverTls,
     /// STARTTLS was requested on a local socket, which has no host name
     /// for TLS to verify.
-    #[error("STARTTLS requested on a local socket: no host name to verify")]
     StartTlsOverUnix,
     /// STARTTLS was requested and the server does not offer it.
     ///
     /// Carrying on would open the session in the clear, which is what
     /// asking for STARTTLS says the caller will not accept.
-    #[error("STARTTLS requested and the server does not advertise it")]
     StartTlsUnsupported,
     /// Credentials that a passive observer could reuse were about to
     /// travel over a cleartext connection.
@@ -143,32 +141,91 @@ pub enum ManagesieveSessionOpenError {
     /// without an encryption layer. That configuration is the default
     /// here; see
     /// [`ManagesieveSessionOpenOptions::allow_cleartext_auth`].
-    #[error("{} SASL mechanism refuses to travel over a cleartext connection", .0.as_str())]
     CleartextAuth(SaslMechanism),
     /// The URL carries no host to connect to; holds its scheme followed by
     /// a colon (`sieve:`).
     #[cfg(feature = "url")]
-    #[error("ManageSieve URL `{0}` has no host")]
     UrlMissingHost(String),
     /// The URL scheme is none of sieve, sieves and unix; holds the
     /// scheme, host and port of the URL, then its scheme.
     #[cfg(feature = "url")]
-    #[error(
-        "ManageSieve URL `{0}` has unsupported scheme `{1}` (expected `sieve`, `sieves` or `unix`)"
-    )]
     UrlUnsupportedScheme(String, String),
     /// The greeting coroutine failed.
-    #[error(transparent)]
-    Greeting(#[from] ManagesieveGreetingGetError),
+    Greeting(ManagesieveGreetingGetError),
     /// The STARTTLS coroutine failed.
-    #[error(transparent)]
-    StartTls(#[from] ManagesieveStartTlsError),
+    StartTls(ManagesieveStartTlsError),
     /// The AUTHENTICATE coroutine failed.
-    #[error(transparent)]
-    Authenticate(#[from] ManagesieveAuthenticateError),
+    Authenticate(ManagesieveAuthenticateError),
     /// The host failed to connect, or to upgrade the stream to TLS.
-    #[error("ManageSieve session failed: network request failed")]
-    Net(#[from] NetError),
+    Net(NetError),
+}
+
+impl fmt::Display for ManagesieveSessionOpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StartTlsOverTls => {
+                f.write_str("STARTTLS requested on an already-encrypted transport: TLS is active")
+            }
+            Self::StartTlsOverUnix => {
+                f.write_str("STARTTLS requested on a local socket: no host name to verify")
+            }
+            Self::StartTlsUnsupported => {
+                f.write_str("STARTTLS requested and the server does not advertise it")
+            }
+            Self::CleartextAuth(mechanism) => write!(
+                f,
+                "{} SASL mechanism refuses to travel over a cleartext connection",
+                mechanism.as_str()
+            ),
+            #[cfg(feature = "url")]
+            Self::UrlMissingHost(url) => write!(f, "ManageSieve URL `{url}` has no host"),
+            #[cfg(feature = "url")]
+            Self::UrlUnsupportedScheme(url, scheme) => write!(
+                f,
+                "ManageSieve URL `{url}` has unsupported scheme `{scheme}` (expected `sieve`, `sieves` or `unix`)"
+            ),
+            Self::Greeting(err) => fmt::Display::fmt(err, f),
+            Self::StartTls(err) => fmt::Display::fmt(err, f),
+            Self::Authenticate(err) => fmt::Display::fmt(err, f),
+            Self::Net(_) => f.write_str("ManageSieve session failed"),
+        }
+    }
+}
+
+impl Error for ManagesieveSessionOpenError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Greeting(err) => err.source(),
+            Self::StartTls(err) => err.source(),
+            Self::Authenticate(err) => err.source(),
+            Self::Net(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ManagesieveGreetingGetError> for ManagesieveSessionOpenError {
+    fn from(err: ManagesieveGreetingGetError) -> Self {
+        Self::Greeting(err)
+    }
+}
+
+impl From<ManagesieveStartTlsError> for ManagesieveSessionOpenError {
+    fn from(err: ManagesieveStartTlsError) -> Self {
+        Self::StartTls(err)
+    }
+}
+
+impl From<ManagesieveAuthenticateError> for ManagesieveSessionOpenError {
+    fn from(err: ManagesieveAuthenticateError) -> Self {
+        Self::Authenticate(err)
+    }
+}
+
+impl From<NetError> for ManagesieveSessionOpenError {
+    fn from(err: NetError) -> Self {
+        Self::Net(err)
+    }
 }
 
 /// Where and how the connection is opened.
@@ -258,6 +315,10 @@ impl ManagesieveSessionTransport {
 
 /// The scheme, host and port of `url`, all an error shows of it: its
 /// userinfo, path and query may hold credentials.
+///
+/// A URL with no host shows its scheme only when it is a ManageSieve
+/// scheme: a value written without one, `alice:secret@host`, parses with
+/// the username as its scheme.
 #[cfg(feature = "url")]
 fn url_location(url: &Url) -> String {
     let scheme = url.scheme();
@@ -265,7 +326,8 @@ fn url_location(url: &Url) -> String {
     match (url.host_str(), url.port()) {
         (Some(host), Some(port)) => format!("{scheme}://{host}:{port}"),
         (Some(host), None) => format!("{scheme}://{host}"),
-        (None, _) => format!("{scheme}:"),
+        (None, _) if matches!(scheme, "sieve" | "sieves" | "unix") => format!("{scheme}:"),
+        (None, _) => String::from("without a `scheme://`"),
     }
 }
 
@@ -843,6 +905,12 @@ mod tests {
         let url = Url::parse("sieve:alice:hunter2").unwrap();
         let err = ManagesieveSessionTransport::from_url(&url).unwrap_err();
         assert_eq!("ManageSieve URL `sieve:` has no host", err.to_string());
+
+        let url = Url::parse("alice:hunter2@example.org").unwrap();
+        let err = ManagesieveSessionTransport::from_url(&url).unwrap_err();
+        let shown = format!("{err} {err:?}");
+        assert!(!shown.contains("alice"), "{shown}");
+        assert!(!shown.contains("hunter2"), "{shown}");
     }
 
     #[cfg(feature = "url")]

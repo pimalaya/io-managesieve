@@ -63,6 +63,8 @@
 //! };
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -70,7 +72,6 @@ use alloc::{
 
 use io_free::{io::Io, net::Handle};
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::ManagesieveIo, rfc5804::response::ManagesieveCompletion, send::*, utils::string,
@@ -97,15 +98,37 @@ impl From<ManagesieveScriptActivateCommand> for Vec<u8> {
 }
 
 /// Failure causes during the ManageSieve SETACTIVE exchange.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ManagesieveScriptActivateError {
     /// The server refused the change, NONEXISTENT being the code to
     /// expect for a name that is not there.
-    #[error("ManageSieve SETACTIVE failed: {0}")]
     Rejected(ManagesieveCompletion),
     /// The underlying command exchange failed.
-    #[error("ManageSieve SETACTIVE failed: {0}")]
-    Send(#[from] ManagesieveCommandSendError),
+    Send(ManagesieveCommandSendError),
+}
+
+impl fmt::Display for ManagesieveScriptActivateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(completion) => write!(f, "ManageSieve SETACTIVE failed: {completion}"),
+            Self::Send(_) => f.write_str("ManageSieve SETACTIVE failed"),
+        }
+    }
+}
+
+impl Error for ManagesieveScriptActivateError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ManagesieveCommandSendError> for ManagesieveScriptActivateError {
+    fn from(err: ManagesieveCommandSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Sends `SETACTIVE`, activating the script called `name`, or

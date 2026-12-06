@@ -24,6 +24,8 @@
 //! stream again: `ManagesieveClientError::is_connection_lost` (std
 //! feature) tells those failures.
 
+use core::{error::Error, fmt};
+
 use alloc::vec::Vec;
 
 use io_free::{
@@ -31,7 +33,6 @@ use io_free::{
     net::{Handle, NetError},
 };
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
     coroutine::ManagesieveIo,
@@ -54,23 +55,48 @@ use crate::{
 pub const MAX_RESPONSE: usize = MAX_LITERAL + 1024 * 1024;
 
 /// Failure causes raised by the command exchange.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ManagesieveCommandSendError {
     /// The stream reached EOF before a complete response arrived.
-    #[error("Reached unexpected EOF on ManageSieve stream")]
     Eof,
     /// The server sent more bytes than a single response may occupy.
-    #[error("ManageSieve response exceeds {MAX_RESPONSE} bytes")]
     ResponseTooLarge,
     /// The bytes read could not be parsed as a ManageSieve response.
-    #[error(transparent)]
-    ParseResponse(#[from] ManagesieveResponseParseError),
+    ParseResponse(ManagesieveResponseParseError),
     /// The host failed a network request.
     ///
     /// The stream is then mid-exchange, an interruption included: close
     /// it.
-    #[error("ManageSieve network request failed")]
-    Net(#[source] NetError),
+    Net(NetError),
+}
+
+impl fmt::Display for ManagesieveCommandSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Eof => f.write_str("Reached unexpected EOF on ManageSieve stream"),
+            Self::ResponseTooLarge => {
+                write!(f, "ManageSieve response exceeds {MAX_RESPONSE} bytes")
+            }
+            Self::ParseResponse(err) => fmt::Display::fmt(err, f),
+            Self::Net(_) => f.write_str("ManageSieve command failed"),
+        }
+    }
+}
+
+impl Error for ManagesieveCommandSendError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::ParseResponse(err) => err.source(),
+            Self::Net(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ManagesieveResponseParseError> for ManagesieveCommandSendError {
+    fn from(err: ManagesieveResponseParseError) -> Self {
+        Self::ParseResponse(err)
+    }
 }
 
 impl From<NetError> for ManagesieveCommandSendError {
@@ -88,7 +114,9 @@ impl From<NetError> for ManagesieveCommandSendError {
 /// non-synchronising literal ManageSieve gives clients needs no
 /// continuation to travel. The lines already read before it is written
 /// answer nothing and are skipped, but for a BYE: the session closed, so
-/// the command is not written and the BYE is its completion.
+/// the command is not written and the BYE is its completion. Only its
+/// first line is traced: a literal after it carries a script, never
+/// logged.
 pub async fn managesieve_send<V: ManagesieveIo>(
     io: Io<V>,
     handle: Handle,
@@ -101,7 +129,17 @@ pub async fn managesieve_send<V: ManagesieveIo>(
         return managesieve_response_read(io, handle).await;
     }
 
-    trace!("send bytes: {}", escape_byte_string(&bytes));
+    let line = bytes
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map_or(bytes.len(), |end| end + 1);
+
+    trace!("send bytes: {}", escape_byte_string(&bytes[..line]));
+
+    if line < bytes.len() {
+        trace!("send {} more bytes", bytes.len() - line);
+    }
+
     io.write_owned(handle, bytes).await?;
     debug!("command sent, awaiting response");
 

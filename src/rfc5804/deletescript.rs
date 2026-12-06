@@ -63,6 +63,8 @@
 //! };
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -70,7 +72,6 @@ use alloc::{
 
 use io_free::{io::Io, net::Handle};
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::ManagesieveIo, rfc5804::response::ManagesieveCompletion, send::*, utils::string,
@@ -96,15 +97,39 @@ impl From<ManagesieveScriptDeleteCommand> for Vec<u8> {
 }
 
 /// Failure causes during the ManageSieve DELETESCRIPT exchange.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ManagesieveScriptDeleteError {
     /// The server refused the deletion, ACTIVE and NONEXISTENT being
     /// the codes to expect.
-    #[error("ManageSieve DELETESCRIPT failed: {0}")]
     Rejected(ManagesieveCompletion),
     /// The underlying command exchange failed.
-    #[error("ManageSieve DELETESCRIPT failed: {0}")]
-    Send(#[from] ManagesieveCommandSendError),
+    Send(ManagesieveCommandSendError),
+}
+
+impl fmt::Display for ManagesieveScriptDeleteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(completion) => {
+                write!(f, "ManageSieve DELETESCRIPT failed: {completion}")
+            }
+            Self::Send(_) => f.write_str("ManageSieve DELETESCRIPT failed"),
+        }
+    }
+}
+
+impl Error for ManagesieveScriptDeleteError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ManagesieveCommandSendError> for ManagesieveScriptDeleteError {
+    fn from(err: ManagesieveCommandSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Sends `DELETESCRIPT`, removing the script called `name`, and reads its

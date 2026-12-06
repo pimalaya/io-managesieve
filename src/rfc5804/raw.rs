@@ -67,11 +67,12 @@
 //! println!("{response}");
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::vec::Vec;
 
 use io_free::{io::Io, net::Handle};
 use log::debug;
-use thiserror::Error;
 
 use crate::{coroutine::ManagesieveIo, rfc5804::response::ManagesieveResponse, send::*};
 
@@ -95,15 +96,36 @@ impl From<ManagesieveRawCommand> for Vec<u8> {
 }
 
 /// Failure causes during a raw ManageSieve exchange.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ManagesieveRawError {
     /// The underlying command exchange failed.
     ///
     /// There is no rejection variant: a NO or BYE is part of what the
     /// caller asked to see, so it travels in the response rather than
     /// in an error.
-    #[error("ManageSieve raw command failed: {0}")]
-    Send(#[from] ManagesieveCommandSendError),
+    Send(ManagesieveCommandSendError),
+}
+
+impl fmt::Display for ManagesieveRawError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Send(_) => f.write_str("ManageSieve raw command failed"),
+        }
+    }
+}
+
+impl Error for ManagesieveRawError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+        }
+    }
+}
+
+impl From<ManagesieveCommandSendError> for ManagesieveRawError {
+    fn from(err: ManagesieveCommandSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Sends `command`, adding the CRLF when it is missing, and returns the

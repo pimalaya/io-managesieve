@@ -8,31 +8,76 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 ### Changed
 
-- **BREAKING**: Ported the client onto [io-free](https://github.com/pimalaya/io-free). Every coroutine is now an `async fn(io, handle, ...)` asking network requests of a vocabulary a host answers, in place of `ManagesieveCoroutine::resume(Option<&[u8]>)` with the `WantsRead` and `WantsWrite` yields. `ManagesieveFooBar::new(..)` becomes `managesieve_foo_bar(io, handle, ..)` (`ManagesieveScriptGet` is `managesieve_script_get`, `ManagesieveStartTls` is `managesieve_start_tls`, `ManagesieveAuthenticate` is `managesieve_authenticate`, and so on); commands, errors, options and outputs keep their names. `coroutine::Managesieve` is the vocabulary of the commands, `ManagesieveIo` and `ManagesieveSessionIo` the bounds a host's own vocabulary meets. `ManagesieveCoroutine`, `ManagesieveCoroutineState`, the old `ManagesieveYield` enum and the `managesieve_try!` macro are gone.
-- **BREAKING**: `send::ManagesieveCommandSend` and `ManagesieveResponseRead` became `send::managesieve_send` and `managesieve_response_read`, returning the `ManagesieveResponse` itself: `ManagesieveResponseReadOk` and its `trailing` bytes are gone. Responses are framed in the host's read buffer: the bytes past a response stay there for the next exchange, and the whole lines read before a command is written answer nothing and are skipped, but for a BYE, which ends the command without writing it. A response longer than `MAX_RESPONSE` bytes fails with `ResponseTooLarge` however the reads split it: at once when its bytes reach the bound unended, where it failed one byte later, and when its completion ends past the bound.
-- **BREAKING**: `ManagesieveCommandSendError` gains `Net`, the host's failure of a network request; it and the command errors no longer derive `Eq` nor `PartialEq`, `NetError` having neither.
-- **BREAKING**: `ManagesieveAuthenticateError::Completed` is gone: a coroutine is a future, consumed once complete.
-- **BREAKING**: The session opener is `session::managesieve_session_open`, running `managesieve_session_connect` then `managesieve_session_start` on the handle it gave; `ManagesieveSessionOpen` and `ManagesieveSessionOpenYield` are gone. `ManagesieveSessionOpenOptions` gains `alpn` and `profile`, STARTTLS over a local socket fails with `StartTlsOverUnix` (it was `StartTlsOverTls`), and a host failure is `ManagesieveSessionOpenError::Net`.
-- **BREAKING**: The std client runs on pimalaya-stream's `NetHost`: `ManagesieveClientStd::new(stream)`, `set_stream`, the public `stream` field and the `ManagesieveStream` trait are gone, a client is built by `ManagesieveClientStd::connect`. `ManagesieveClient::run` and `ManagesieveClientAsync::run` take the coroutine future; the commands run on `handle()`, `client::HANDLE` by default.
-- **BREAKING**: Removed the `rustls-ring`, `rustls-aws`, `native-tls` and `vendored` features, the `anyhow` dependency and `ManagesieveClientError::Tls` and `Io`: an application picks its TLS provider on pimalaya-stream. `std` now pulls `url`, pimalaya-stream with `net` and `rand`, and joins the defaults (`["client", "scram", "std"]`). Without a provider, a TLS connect or upgrade fails at run time.
-- **BREAKING**: The `UrlMissingHost` and `UrlUnsupportedScheme` variants of `session::ManagesieveSessionOpenError`, the errors of `ManagesieveSessionTransport::from_url`, hold and print the scheme, host and port of the URL only, as io-imap's do: they held the whole URL, its userinfo, password included, as well.
-- **BREAKING**: `coroutine::Managesieve` embeds io-free's whole network group (`Net(group io_free::net_group)`): `ManagesieveYield::Read`, `Write`, `Connect` and `TlsUpgrade` become `ManagesieveYield::Net(NetYield::Read(..))` and so on, `ManagesieveOutput` likewise (`ManagesieveOutput::Net(NetOutput::Write(..))`), and the vocabulary now asks `NetClose` too, so a host's match answers `NetYield::Close`. A host on pimalaya-stream answers the whole group with `NetHost::answer(ask, answer)` in one arm. A vocabulary holding a group has no generated `ManagesieveYield::forward` nor `Relay` impl: a layer writes `ManagesieveYield::Net(ask) => ask.forward(io, answer)`, its own vocabulary yielding `NetClose` as well. `ManagesieveIo` and `ManagesieveSessionIo` are unchanged.
-- **BREAKING**: The client traits' script commands are named after their coroutines: `list_scripts` is `script_list`, `get_script` `script_get`, `put_script` `script_put`, `check_script` `script_check`, `activate_script` `script_activate`, `delete_script` `script_delete` and `rename_script` `script_rename`. Every command borrows its arguments: `noop(Option<&str>)`, `have_space(&str, u32)`, `script_get(&str)`, `script_put(&str, &[u8])`, `script_check(&[u8])`, `script_activate(Option<&str>)`, `script_delete(&str)`, `script_rename(&str, &str)` and `raw(&[u8])`; a caller passing `String::from("main")` or `script.to_vec()` passes `"main"` or `&script`.
-- **BREAKING**: The `client` module, with `ManagesieveClient`, `ManagesieveClientAsync`, `ManagesieveClientError`, `IO`, `HANDLE`, `default_alpn` and `default_port`, compiles under the `client` feature, without std: an application implementing the traits on its own host builds with `default-features = false, features = ["client"]`. `ManagesieveClientStd`, `ManagesieveClientStdConnectOptions` and `MANAGESIEVE_READ_TIMEOUT` stay under `std`.
-- `ManagesieveClientStd` gives its `NetHost` the read timeout with `set_read_timeout` and answers every network request with `NetHost::answer`: the read deadline is unchanged, now held by the host. The `run` docs of both traits say the coroutines read with no deadline of their own, a host setting its own.
+- Raised the minimum supported Rust version to 1.92, the single MSRV of the Pimalaya io-* family.
+- **BREAKING**: Ported the client onto [io-free](https://github.com/pimalaya/io-free).
+
+  Every coroutine is now an `async fn(io, handle, ...)` asking network requests of a vocabulary a host answers, in place of `ManagesieveCoroutine::resume(Option<&[u8]>)` with the `WantsRead` and `WantsWrite` yields. `ManagesieveFooBar::new(..)` becomes `managesieve_foo_bar(io, handle, ..)` (`ManagesieveScriptGet` is `managesieve_script_get`, `ManagesieveStartTls` is `managesieve_start_tls`, `ManagesieveAuthenticate` is `managesieve_authenticate`, and so on); commands, errors, options and outputs keep their names. `coroutine::Managesieve` is the vocabulary of the commands, `ManagesieveIo` and `ManagesieveSessionIo` the bounds a host's own vocabulary meets. `ManagesieveCoroutine`, `ManagesieveCoroutineState`, the 0.6.0 `ManagesieveYield` enum and the `managesieve_try!` macro are gone.
+
+- **BREAKING**: Embedded io-free's whole network group in `coroutine::Managesieve` (`Net(group io_free::net_group)`).
+
+  The vocabulary's requests are `ManagesieveYield::Net(NetYield::Read(..))` and so on, `ManagesieveOutput` likewise (`ManagesieveOutput::Net(NetOutput::Write(..))`), and it asks `NetClose` too, so a host's match answers `NetYield::Close`. A host on pimalaya-stream answers the whole group with `NetHost::answer(ask, answer)` in one arm. A vocabulary holding a group has no generated `ManagesieveYield::forward` nor `Relay` impl: a layer writes `ManagesieveYield::Net(ask) => ask.forward(io, answer)`, its own vocabulary yielding `NetClose` as well.
+
+- **BREAKING**: Replaced `send::ManagesieveCommandSend` and `ManagesieveResponseRead` with `send::managesieve_send` and `managesieve_response_read`, returning the `ManagesieveResponse` itself.
+
+  `ManagesieveResponseReadOk` and its `trailing` bytes are gone. Responses are framed in the host's read buffer: the bytes past a response stay there for the next exchange, and the whole lines read before a command is written answer nothing and are skipped, but for a BYE, which ends the command without writing it. A response longer than `MAX_RESPONSE` bytes fails with `ResponseTooLarge` however the reads split it: at once when its bytes reach the bound unended, where it failed one byte later, and when its completion ends past the bound.
+
+- **BREAKING**: Added `Net`, the host's failure of a network request, to `ManagesieveCommandSendError`, and dropped `Eq` and `PartialEq` from it and the command errors, `NetError` having neither.
+
+- **BREAKING**: Removed `ManagesieveAuthenticateError::Completed`: a coroutine is a future, consumed once complete.
+
+- **BREAKING**: Replaced `ManagesieveSessionOpen` and `ManagesieveSessionOpenYield` with `session::managesieve_session_open`, running `managesieve_session_connect` then `managesieve_session_start` on the handle it gave.
+
+  `ManagesieveSessionOpenOptions` gains `alpn` and `profile`, STARTTLS over a local socket fails with `StartTlsOverUnix` (it was `StartTlsOverTls`), and a host failure is `ManagesieveSessionOpenError::Net`.
+
+- **BREAKING**: Moved the std client onto pimalaya-stream's `NetHost`, built by `ManagesieveClientStd::connect` only.
+
+  `ManagesieveClientStd::new(stream)`, `set_stream`, the public `stream` field and the `ManagesieveStream` trait are gone. `ManagesieveClient::run` and `ManagesieveClientAsync::run` take the coroutine future, the commands running on `handle()`, `client::HANDLE` by default. The `run` docs of both traits say the coroutines read with no deadline of their own, a host setting its own.
+
+- **BREAKING**: Removed the `rustls-ring`, `rustls-aws`, `native-tls` and `vendored` features, the `anyhow` dependency and `ManagesieveClientError::Tls` and `Io`.
+
+  An application picks its TLS provider on pimalaya-stream. `std` now pulls `url`, pimalaya-stream with `net` and `rand`, and joins the defaults (`["client", "scram", "std"]`). Without a provider, a TLS connect or upgrade fails at run time.
+
+- **BREAKING**: Moved the `client` module, with `ManagesieveClient`, `ManagesieveClientAsync`, `ManagesieveClientError`, `IO`, `HANDLE`, `default_alpn` and `default_port`, under the `client` feature, without std.
+
+  An application implementing the traits on its own host builds with `default-features = false, features = ["client"]`. `ManagesieveClientStd`, `ManagesieveClientStdConnectOptions` and `MANAGESIEVE_READ_TIMEOUT` stay under `std`.
+
+- **BREAKING**: Renamed the client traits' script commands after their coroutines, and made every command borrow its arguments.
+
+  `list_scripts` is `script_list`, `get_script` `script_get`, `put_script` `script_put`, `check_script` `script_check`, `activate_script` `script_activate`, `delete_script` `script_delete` and `rename_script` `script_rename`. The commands take `noop(Option<&str>)`, `have_space(&str, u32)`, `script_get(&str)`, `script_put(&str, &[u8])`, `script_check(&[u8])`, `script_activate(Option<&str>)`, `script_delete(&str)`, `script_rename(&str, &str)` and `raw(&[u8])`; a caller passing `String::from("main")` or `script.to_vec()` passes `"main"` or `&script`.
+
+- **BREAKING**: Narrowed `UrlMissingHost` and `UrlUnsupportedScheme` of `session::ManagesieveSessionOpenError` to the scheme, host and port of the URL, as io-imap's are.
+
+  They are the errors of `ManagesieveSessionTransport::from_url`, and held and printed the whole URL, its userinfo, password included.
+
+- Wrote every error by hand, dropping the `thiserror` dependency, and made each message say its own level once.
+
+  A wrapped error is returned by `source()` and no longer repeated in the message: `ManageSieve NOOP failed` no longer ends with its cause, `ManagesieveCommandSendError::Net` reads `ManageSieve command failed`, `ManagesieveSessionOpenError::Net` `ManageSieve session failed`, and `CancelFailed` names the mechanism's failure without its cause. An application prints the whole chain by walking `source()`.
 
 ### Added
 
-- **BREAKING**: `ManagesieveClientError::ProfileUnsupported(NetProfile)`: `ManagesieveClientStd::connect` refuses session options naming a network profile other than 0 before opening any socket, its host holding the TLS and proxy of its options as profile 0 only. A match on the error adds the variant.
-- **BREAKING**: `ManagesieveClientStdConnectOptions::read_timeout`, 60 s by default (`client::MANAGESIEVE_READ_TIMEOUT`): a read waiting on a silent server fails rather than blocking. It bounds the connect, through a proxy or not, the TLS handshake of the connect and of STARTTLS, and each write to a server that stops reading as well, as the connect and write timeouts of pimalaya-stream's `NetHost`, each socket operation having the whole timeout; the name resolution and a Unix-domain connect wait for ever. A caller building the options as a struct literal adds the field or `..Default::default()`.
-- **BREAKING**: `ManagesieveClientError::AlpnConflict`, when the ALPN protocols of the TLS options and of the session options differ; the session asks those of the TLS options when it names none.
-- **BREAKING**: `ManagesieveClientError::is_connection_lost` and `ManagesieveClientError::ConnectionLost`. ManageSieve has no tags, so a command failing after its write (a network failure or a read deadline passed, the end of the stream, a line that does not parse, a response too large, an AUTHENTICATE cancellation not read whole) leaves the rest of its response to answer the next command: `ManagesieveClientStd` then refuses every command with `ConnectionLost` until a new client connects. An application implementing `ManagesieveClient::run` on its own host does the same with `is_connection_lost`.
-- **BREAKING**: `ManagesieveAuthenticateError::CancelFailed`, carrying the mechanism's failure and why the cancellation failed, when the `"*"` was not written or its reply not read whole; such an exchange returned the mechanism's error alone.
+- **BREAKING**: Added `ManagesieveClientStdConnectOptions::read_timeout`, 60 s by default (`client::MANAGESIEVE_READ_TIMEOUT`).
+
+  A read waiting on a silent server fails rather than blocking. It bounds the connect, through a proxy or not, the TLS handshake of the connect and of STARTTLS, and each write to a server that stops reading as well, as the read, connect and write timeouts of pimalaya-stream's `NetHost`, each socket operation having the whole timeout; the name resolution and a Unix-domain connect wait for ever. A caller building the options as a struct literal adds the field or `..Default::default()`.
+
+- **BREAKING**: Added `ManagesieveClientError::is_connection_lost` and `ManagesieveClientError::ConnectionLost`.
+
+  ManageSieve has no tags, so a command failing after its write (a network failure or a read deadline passed, the end of the stream, a line that does not parse, a response too large, an AUTHENTICATE cancellation not read whole) leaves the rest of its response to answer the next command: `ManagesieveClientStd` then refuses every command with `ConnectionLost` until a new client connects. An application implementing `ManagesieveClient::run` on its own host does the same with `is_connection_lost`.
+
+- **BREAKING**: Added `ManagesieveClientError::ProfileUnsupported(NetProfile)`: `ManagesieveClientStd::connect` refuses session options naming a network profile other than 0 before opening any socket, its host holding the TLS and proxy of its options as profile 0 only.
+
+- **BREAKING**: Added `ManagesieveClientError::AlpnConflict`, when the ALPN protocols of the TLS options and of the session options differ; the session asks those of the TLS options when it names none.
+
+- **BREAKING**: Added `ManagesieveAuthenticateError::CancelFailed`, carrying the mechanism's failure and why the cancellation failed, when the `"*"` was not written or its reply not read whole; such an exchange returned the mechanism's error alone.
 
 ### Fixed
 
-- AUTHENTICATE skips the whole lines read before each client response, the `"*"` cancelling the exchange included, as it does before the command: a completion buffered with a challenge no longer ends the exchange before the client answered it. A BYE among them ends the exchange without writing.
-- A mechanism speaking second, CRAM-MD5, refuses an OK sent before its challenge with `ManagesieveAuthenticateError::UnexpectedOk`, where it completed having proven nothing.
+- Stopped tracing the script a PUTSCRIPT or CHECKSCRIPT carries: `managesieve_send` traces the first line of a command and counts the bytes after it.
+
+- Made AUTHENTICATE skip the whole lines read before each client response, the `"*"` cancelling the exchange included, as it does before the command.
+
+  A completion buffered with a challenge no longer ends the exchange before the client answered it. A BYE among them ends the exchange without writing.
+
+- Made a mechanism speaking second, CRAM-MD5, refuse an OK sent before its challenge with `ManagesieveAuthenticateError::UnexpectedOk`, where it completed having proven nothing.
 
 ## [0.6.0] - 2026-11-21
 

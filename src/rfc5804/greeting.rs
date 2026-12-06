@@ -71,9 +71,10 @@
 //! println!("{capabilities}");
 //! ```
 
+use core::{error::Error, fmt};
+
 use io_free::{io::Io, net::Handle};
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::ManagesieveIo,
@@ -85,10 +86,9 @@ use crate::{
 };
 
 /// Failure causes while reading a ManageSieve greeting.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ManagesieveGreetingGetError {
     /// The server greeted with NO or BYE, refusing the connection.
-    #[error("ManageSieve greeting failed: {0}")]
     Rejected(ManagesieveCompletion),
     /// The server sent bytes past the greeting.
     ///
@@ -97,11 +97,36 @@ pub enum ManagesieveGreetingGetError {
     /// a STARTTLS upgrade is about to open. The bytes stay unread in the
     /// host's buffer: the stream must not be upgraded, nor that buffer
     /// read once it is.
-    #[error("ManageSieve greeting carried trailing bytes: refusing the session")]
     Injection,
     /// The underlying read failed.
-    #[error("ManageSieve greeting failed: {0}")]
-    Send(#[from] ManagesieveCommandSendError),
+    Send(ManagesieveCommandSendError),
+}
+
+impl fmt::Display for ManagesieveGreetingGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(completion) => write!(f, "ManageSieve greeting failed: {completion}"),
+            Self::Injection => {
+                f.write_str("ManageSieve greeting carried trailing bytes: refusing the session")
+            }
+            Self::Send(_) => f.write_str("ManageSieve greeting failed"),
+        }
+    }
+}
+
+impl Error for ManagesieveGreetingGetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ManagesieveCommandSendError> for ManagesieveGreetingGetError {
+    fn from(err: ManagesieveCommandSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Reads the greeting and returns the capabilities it advertises.

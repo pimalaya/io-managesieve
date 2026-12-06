@@ -61,11 +61,12 @@
 //! };
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::vec::Vec;
 
 use io_free::{io::Io, net::Handle};
 use log::debug;
-use thiserror::Error;
 
 use crate::{coroutine::ManagesieveIo, rfc5804::response::ManagesieveCompletion, send::*};
 
@@ -82,15 +83,37 @@ impl From<ManagesieveLogoutCommand> for Vec<u8> {
 }
 
 /// Failure causes during the ManageSieve LOGOUT exchange.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ManagesieveLogoutError {
     /// The server answered something other than OK, which the
     /// specification says it must not.
-    #[error("ManageSieve LOGOUT failed: {0}")]
     Rejected(ManagesieveCompletion),
     /// The underlying command exchange failed.
-    #[error("ManageSieve LOGOUT failed: {0}")]
-    Send(#[from] ManagesieveCommandSendError),
+    Send(ManagesieveCommandSendError),
+}
+
+impl fmt::Display for ManagesieveLogoutError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(completion) => write!(f, "ManageSieve LOGOUT failed: {completion}"),
+            Self::Send(_) => f.write_str("ManageSieve LOGOUT failed"),
+        }
+    }
+}
+
+impl Error for ManagesieveLogoutError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ManagesieveCommandSendError> for ManagesieveLogoutError {
+    fn from(err: ManagesieveCommandSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Sends `LOGOUT` and reads its OK.

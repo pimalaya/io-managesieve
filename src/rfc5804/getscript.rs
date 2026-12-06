@@ -65,6 +65,8 @@
 //! println!("{}", String::from_utf8_lossy(&script));
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -72,7 +74,6 @@ use alloc::{
 
 use io_free::{io::Io, net::Handle};
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::ManagesieveIo, rfc5804::response::ManagesieveCompletion, send::*, utils::string,
@@ -98,18 +99,42 @@ impl From<ManagesieveScriptGetCommand> for Vec<u8> {
 }
 
 /// Failure causes during the ManageSieve GETSCRIPT exchange.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ManagesieveScriptGetError {
     /// The server refused the command, NONEXISTENT being the code to
     /// expect for a name that is not there.
-    #[error("ManageSieve GETSCRIPT failed: {0}")]
     Rejected(ManagesieveCompletion),
     /// The server answered OK without sending the script.
-    #[error("ManageSieve GETSCRIPT failed: server returned no script")]
     MissingScript,
     /// The underlying command exchange failed.
-    #[error("ManageSieve GETSCRIPT failed: {0}")]
-    Send(#[from] ManagesieveCommandSendError),
+    Send(ManagesieveCommandSendError),
+}
+
+impl fmt::Display for ManagesieveScriptGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(completion) => write!(f, "ManageSieve GETSCRIPT failed: {completion}"),
+            Self::MissingScript => {
+                f.write_str("ManageSieve GETSCRIPT failed: server returned no script")
+            }
+            Self::Send(_) => f.write_str("ManageSieve GETSCRIPT failed"),
+        }
+    }
+}
+
+impl Error for ManagesieveScriptGetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ManagesieveCommandSendError> for ManagesieveScriptGetError {
+    fn from(err: ManagesieveCommandSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Sends `GETSCRIPT`, downloading the script called `name`, and returns

@@ -65,6 +65,8 @@
 //! println!("{tag:?}");
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -72,7 +74,6 @@ use alloc::{
 
 use io_free::{io::Io, net::Handle};
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::ManagesieveIo,
@@ -107,15 +108,37 @@ impl From<ManagesieveNoopCommand> for Vec<u8> {
 }
 
 /// Failure causes during the ManageSieve NOOP exchange.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ManagesieveNoopError {
     /// The server refused the command, which for a NOOP means it does
     /// not know it.
-    #[error("ManageSieve NOOP failed: {0}")]
     Rejected(ManagesieveCompletion),
     /// The underlying command exchange failed.
-    #[error("ManageSieve NOOP failed: {0}")]
-    Send(#[from] ManagesieveCommandSendError),
+    Send(ManagesieveCommandSendError),
+}
+
+impl fmt::Display for ManagesieveNoopError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(completion) => write!(f, "ManageSieve NOOP failed: {completion}"),
+            Self::Send(_) => f.write_str("ManageSieve NOOP failed"),
+        }
+    }
+}
+
+impl Error for ManagesieveNoopError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ManagesieveCommandSendError> for ManagesieveNoopError {
+    fn from(err: ManagesieveCommandSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Sends `NOOP`, asking the server to echo `tag` back when given, and
@@ -146,9 +169,11 @@ pub async fn managesieve_noop<V: ManagesieveIo>(
 
 #[cfg(test)]
 mod tests {
-    use alloc::string::ToString;
+    use core::error::Error;
 
-    use io_free::io::Io;
+    use alloc::{string::ToString, vec::Vec};
+
+    use io_free::{io::Io, net::NetError};
 
     use crate::{
         coroutine::{
@@ -201,5 +226,30 @@ mod tests {
             err,
             ManagesieveNoopError::Send(ManagesieveCommandSendError::Eof)
         ));
+    }
+
+    /// Each message of the chain says its own level, the wrapped error
+    /// being reached through `source` only.
+    #[test]
+    fn a_failed_read_says_each_level_once() {
+        let steps = [Write(b"NOOP\r\n"), Fail(NetError::TimedOut)];
+        let err = script(managesieve_noop(IO, HANDLE, None), &steps).unwrap_err();
+
+        let mut chain = Vec::new();
+        let mut level: Option<&dyn Error> = Some(&err);
+
+        while let Some(err) = level {
+            chain.push(err.to_string());
+            level = err.source();
+        }
+
+        assert_eq!(
+            chain,
+            [
+                "ManageSieve NOOP failed",
+                "ManageSieve command failed",
+                "Network request timed out",
+            ]
+        );
     }
 }

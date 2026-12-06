@@ -68,10 +68,9 @@
 #[cfg(feature = "std")]
 mod connect;
 
-use core::future::Future;
+use core::{error::Error, fmt, future::Future};
 #[cfg(feature = "std")]
 use core::{
-    fmt,
     pin::{Pin, pin},
     time::Duration,
 };
@@ -90,7 +89,6 @@ use io_free::{
 use io_sasl::mechanism::Sasl;
 #[cfg(feature = "std")]
 use pimalaya_stream::net::NetHost;
-use thiserror::Error;
 
 #[cfg(feature = "std")]
 use crate::send::MAX_RESPONSE;
@@ -110,63 +108,45 @@ use crate::{
 pub use connect::ManagesieveClientStdConnectOptions;
 
 /// Errors returned by the client surfaces.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum ManagesieveClientError {
     /// The greeting coroutine failed.
-    #[error(transparent)]
-    Greeting(#[from] ManagesieveGreetingGetError),
+    Greeting(ManagesieveGreetingGetError),
     /// The CAPABILITY coroutine failed.
-    #[error(transparent)]
-    Capability(#[from] ManagesieveCapabilityGetError),
+    Capability(ManagesieveCapabilityGetError),
     /// The STARTTLS coroutine failed.
-    #[error(transparent)]
-    StartTls(#[from] ManagesieveStartTlsError),
+    StartTls(ManagesieveStartTlsError),
     /// The AUTHENTICATE coroutine failed.
-    #[error(transparent)]
-    Authenticate(#[from] ManagesieveAuthenticateError),
+    Authenticate(ManagesieveAuthenticateError),
     /// The LOGOUT coroutine failed.
-    #[error(transparent)]
-    Logout(#[from] ManagesieveLogoutError),
+    Logout(ManagesieveLogoutError),
     /// The NOOP coroutine failed.
-    #[error(transparent)]
-    Noop(#[from] ManagesieveNoopError),
+    Noop(ManagesieveNoopError),
     /// The UNAUTHENTICATE coroutine failed.
-    #[error(transparent)]
-    Unauthenticate(#[from] ManagesieveUnauthenticateError),
+    Unauthenticate(ManagesieveUnauthenticateError),
     /// The HAVESPACE coroutine failed.
-    #[error(transparent)]
-    HaveSpace(#[from] ManagesieveHaveSpaceError),
+    HaveSpace(ManagesieveHaveSpaceError),
     /// The LISTSCRIPTS coroutine failed.
-    #[error(transparent)]
-    ScriptList(#[from] ManagesieveScriptListError),
+    ScriptList(ManagesieveScriptListError),
     /// The GETSCRIPT coroutine failed.
-    #[error(transparent)]
-    ScriptGet(#[from] ManagesieveScriptGetError),
+    ScriptGet(ManagesieveScriptGetError),
     /// The PUTSCRIPT coroutine failed.
-    #[error(transparent)]
-    ScriptPut(#[from] ManagesieveScriptPutError),
+    ScriptPut(ManagesieveScriptPutError),
     /// The CHECKSCRIPT coroutine failed.
-    #[error(transparent)]
-    ScriptCheck(#[from] ManagesieveScriptCheckError),
+    ScriptCheck(ManagesieveScriptCheckError),
     /// The SETACTIVE coroutine failed.
-    #[error(transparent)]
-    ScriptActivate(#[from] ManagesieveScriptActivateError),
+    ScriptActivate(ManagesieveScriptActivateError),
     /// The DELETESCRIPT coroutine failed.
-    #[error(transparent)]
-    ScriptDelete(#[from] ManagesieveScriptDeleteError),
+    ScriptDelete(ManagesieveScriptDeleteError),
     /// The RENAMESCRIPT coroutine failed.
-    #[error(transparent)]
-    ScriptRename(#[from] ManagesieveScriptRenameError),
+    ScriptRename(ManagesieveScriptRenameError),
     /// The raw passthrough coroutine failed.
-    #[error(transparent)]
-    Raw(#[from] ManagesieveRawError),
+    Raw(ManagesieveRawError),
     /// The session-opening coroutine failed.
-    #[error(transparent)]
-    SessionOpen(#[from] ManagesieveSessionOpenError),
+    SessionOpen(ManagesieveSessionOpenError),
     /// The ALPN protocols of the TLS options and of the session options
     /// differ, so [`ManagesieveClientStd::connect`] cannot tell which to
     /// offer.
-    #[error("ManageSieve ALPN conflict: TLS options offer {tls:?}, session options {session:?}")]
     AlpnConflict {
         /// The ALPN protocols of the TLS options.
         tls: Vec<String>,
@@ -177,7 +157,6 @@ pub enum ManagesieveClientError {
     /// default, while [`ManagesieveClientStd`] holds the settings of
     /// profile 0 only: [`ManagesieveClientStd::connect`] fails with it
     /// before opening a socket.
-    #[error("ManageSieve network profile {} unsupported: the std client connects with profile 0 only", .0.0)]
     ProfileUnsupported(NetProfile),
     /// The implementor's own transport failed.
     ///
@@ -185,14 +164,177 @@ pub enum ManagesieveClientError {
     /// coroutine errors; this variant exists for implementors whose
     /// failures are something else, such as a JNI upcall or a
     /// runtime-specific socket error.
-    #[error(transparent)]
-    Transport(Box<dyn core::error::Error + Send + Sync>),
+    Transport(Box<dyn Error + Send + Sync>),
     /// An earlier command lost the connection (see
     /// [`is_connection_lost`](Self::is_connection_lost)), so this one
     /// was refused unwritten: what is left of a response on the stream
     /// would answer it.
-    #[error("ManageSieve connection lost: reconnect before sending a command")]
     ConnectionLost,
+}
+
+impl fmt::Display for ManagesieveClientError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Greeting(err) => fmt::Display::fmt(err, f),
+            Self::Capability(err) => fmt::Display::fmt(err, f),
+            Self::StartTls(err) => fmt::Display::fmt(err, f),
+            Self::Authenticate(err) => fmt::Display::fmt(err, f),
+            Self::Logout(err) => fmt::Display::fmt(err, f),
+            Self::Noop(err) => fmt::Display::fmt(err, f),
+            Self::Unauthenticate(err) => fmt::Display::fmt(err, f),
+            Self::HaveSpace(err) => fmt::Display::fmt(err, f),
+            Self::ScriptList(err) => fmt::Display::fmt(err, f),
+            Self::ScriptGet(err) => fmt::Display::fmt(err, f),
+            Self::ScriptPut(err) => fmt::Display::fmt(err, f),
+            Self::ScriptCheck(err) => fmt::Display::fmt(err, f),
+            Self::ScriptActivate(err) => fmt::Display::fmt(err, f),
+            Self::ScriptDelete(err) => fmt::Display::fmt(err, f),
+            Self::ScriptRename(err) => fmt::Display::fmt(err, f),
+            Self::Raw(err) => fmt::Display::fmt(err, f),
+            Self::SessionOpen(err) => fmt::Display::fmt(err, f),
+            Self::AlpnConflict { tls, session } => write!(
+                f,
+                "ManageSieve ALPN conflict: TLS options offer {tls:?}, session options {session:?}"
+            ),
+            Self::ProfileUnsupported(profile) => write!(
+                f,
+                "ManageSieve network profile {} unsupported: the std client connects with profile 0 only",
+                profile.0
+            ),
+            Self::Transport(err) => fmt::Display::fmt(err, f),
+            Self::ConnectionLost => {
+                f.write_str("ManageSieve connection lost: reconnect before sending a command")
+            }
+        }
+    }
+}
+
+impl Error for ManagesieveClientError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Greeting(err) => err.source(),
+            Self::Capability(err) => err.source(),
+            Self::StartTls(err) => err.source(),
+            Self::Authenticate(err) => err.source(),
+            Self::Logout(err) => err.source(),
+            Self::Noop(err) => err.source(),
+            Self::Unauthenticate(err) => err.source(),
+            Self::HaveSpace(err) => err.source(),
+            Self::ScriptList(err) => err.source(),
+            Self::ScriptGet(err) => err.source(),
+            Self::ScriptPut(err) => err.source(),
+            Self::ScriptCheck(err) => err.source(),
+            Self::ScriptActivate(err) => err.source(),
+            Self::ScriptDelete(err) => err.source(),
+            Self::ScriptRename(err) => err.source(),
+            Self::Raw(err) => err.source(),
+            Self::SessionOpen(err) => err.source(),
+            Self::Transport(err) => err.source(),
+            _ => None,
+        }
+    }
+}
+
+impl From<ManagesieveGreetingGetError> for ManagesieveClientError {
+    fn from(err: ManagesieveGreetingGetError) -> Self {
+        Self::Greeting(err)
+    }
+}
+
+impl From<ManagesieveCapabilityGetError> for ManagesieveClientError {
+    fn from(err: ManagesieveCapabilityGetError) -> Self {
+        Self::Capability(err)
+    }
+}
+
+impl From<ManagesieveStartTlsError> for ManagesieveClientError {
+    fn from(err: ManagesieveStartTlsError) -> Self {
+        Self::StartTls(err)
+    }
+}
+
+impl From<ManagesieveAuthenticateError> for ManagesieveClientError {
+    fn from(err: ManagesieveAuthenticateError) -> Self {
+        Self::Authenticate(err)
+    }
+}
+
+impl From<ManagesieveLogoutError> for ManagesieveClientError {
+    fn from(err: ManagesieveLogoutError) -> Self {
+        Self::Logout(err)
+    }
+}
+
+impl From<ManagesieveNoopError> for ManagesieveClientError {
+    fn from(err: ManagesieveNoopError) -> Self {
+        Self::Noop(err)
+    }
+}
+
+impl From<ManagesieveUnauthenticateError> for ManagesieveClientError {
+    fn from(err: ManagesieveUnauthenticateError) -> Self {
+        Self::Unauthenticate(err)
+    }
+}
+
+impl From<ManagesieveHaveSpaceError> for ManagesieveClientError {
+    fn from(err: ManagesieveHaveSpaceError) -> Self {
+        Self::HaveSpace(err)
+    }
+}
+
+impl From<ManagesieveScriptListError> for ManagesieveClientError {
+    fn from(err: ManagesieveScriptListError) -> Self {
+        Self::ScriptList(err)
+    }
+}
+
+impl From<ManagesieveScriptGetError> for ManagesieveClientError {
+    fn from(err: ManagesieveScriptGetError) -> Self {
+        Self::ScriptGet(err)
+    }
+}
+
+impl From<ManagesieveScriptPutError> for ManagesieveClientError {
+    fn from(err: ManagesieveScriptPutError) -> Self {
+        Self::ScriptPut(err)
+    }
+}
+
+impl From<ManagesieveScriptCheckError> for ManagesieveClientError {
+    fn from(err: ManagesieveScriptCheckError) -> Self {
+        Self::ScriptCheck(err)
+    }
+}
+
+impl From<ManagesieveScriptActivateError> for ManagesieveClientError {
+    fn from(err: ManagesieveScriptActivateError) -> Self {
+        Self::ScriptActivate(err)
+    }
+}
+
+impl From<ManagesieveScriptDeleteError> for ManagesieveClientError {
+    fn from(err: ManagesieveScriptDeleteError) -> Self {
+        Self::ScriptDelete(err)
+    }
+}
+
+impl From<ManagesieveScriptRenameError> for ManagesieveClientError {
+    fn from(err: ManagesieveScriptRenameError) -> Self {
+        Self::ScriptRename(err)
+    }
+}
+
+impl From<ManagesieveRawError> for ManagesieveClientError {
+    fn from(err: ManagesieveRawError) -> Self {
+        Self::Raw(err)
+    }
+}
+
+impl From<ManagesieveSessionOpenError> for ManagesieveClientError {
+    fn from(err: ManagesieveSessionOpenError) -> Self {
+        Self::SessionOpen(err)
+    }
 }
 
 impl ManagesieveClientError {

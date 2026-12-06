@@ -20,10 +20,23 @@ A coroutine reading a response SHALL read each byte once: a logical line arrivin
 `managesieve_response_read` and the authentication exchange SHALL share one line reader. A response SHALL fail with `ResponseTooLarge` once its bytes, the lines already read included, reach `MAX_RESPONSE` before its completion, without asking a further read, and when its completion ends past `MAX_RESPONSE`, so that the same bytes fail however the reads split them; in the authentication exchange the bound applies to the line being read.
 
 ### Requirement: Error shape
-Each command SHALL declare its own error enum, normalising to `"ManageSieve <COMMAND> failed: <cause>"`, with a `Rejected(ManagesieveCompletion)` variant for a NO or BYE and a `Send` variant wrapping the base exchange, whose `Net` variant carries the host's failure of a network request. RFC wire tokens SHALL keep their exact spelling.
+Each command SHALL declare its own error enum, written by hand with its own `Display` and `Error`, reading `"ManageSieve <COMMAND> failed"`, with a `Rejected(ManagesieveCompletion)` variant for a NO or BYE, printing the completion after the message, and a `Send` variant wrapping the base exchange, whose `Net` variant carries the host's failure of a network request. A message SHALL say its own level only: a wrapped error SHALL be returned by `source()` and never printed by the error wrapping it, and a variant standing for a whole error of another coroutine SHALL print that error's message and return its source. RFC wire tokens SHALL keep their exact spelling.
+
+#### Scenario: A read timing out
+- GIVEN a NOOP whose read fails with the host's `TimedOut`
+- WHEN its error chain is walked through `source()`
+- THEN it reads `ManageSieve NOOP failed`, `ManageSieve command failed`, `Network request timed out`
 
 ### Requirement: Documented exchanges
 Every command module SHALL open with an example driving its coroutine through an io-free `Pump`, compiled as a doctest, since driving that loop correctly is the whole contract. Each example SHALL state the stream the coroutine needs (connected, TLS negotiated, the greeting read, the session authenticated), and every example and doc test SHALL read into a buffer limited to twice `MAX_RESPONSE`, as the std client does, so a legal response cannot make it fail. The AUTHENTICATE example SHALL read the greeting first.
 
 ### Requirement: Vocabulary and bounds
 `coroutine::Managesieve` SHALL be the io-free vocabulary of the coroutines, embedding io-free's network group (`Net(group io_free::net_group)`: `NetRead`, `NetWrite`, `NetConnect`, `NetTlsUpgrade` and `NetClose`), which pimalaya-stream's `NetHost::answer` answers whole. Every command coroutine SHALL be an `async fn` taking an `Io` token and the `Handle` of its stream, bounded by `ManagesieveIo` (reads and writes), and the session coroutines by `ManagesieveSessionIo` (plus connect and TLS upgrade), never by a concrete vocabulary, so an application's own vocabulary holding those requests runs them.
+
+### Requirement: Command trace
+`send::managesieve_send` SHALL trace the first line of a command only, and the count of the bytes after it: a literal following that line carries a script, which no log SHALL hold at any level. The authentication exchange SHALL trace none of the bytes it writes.
+
+#### Scenario: A script stored
+- GIVEN a logger capturing every level
+- WHEN `script_put` and `script_check` send a script, after a PLAIN authentication
+- THEN the PUTSCRIPT line is traced, and no line holds the script, the password or the payload carrying it

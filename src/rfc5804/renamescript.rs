@@ -65,6 +65,8 @@
 //! };
 //! ```
 
+use core::{error::Error, fmt};
+
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -72,7 +74,6 @@ use alloc::{
 
 use io_free::{io::Io, net::Handle};
 use log::debug;
-use thiserror::Error;
 
 use crate::{
     coroutine::ManagesieveIo, rfc5804::response::ManagesieveCompletion, send::*, utils::string,
@@ -102,16 +103,40 @@ impl From<ManagesieveScriptRenameCommand> for Vec<u8> {
 }
 
 /// Failure causes during the ManageSieve RENAMESCRIPT exchange.
-#[derive(Clone, Debug, Error)]
+#[derive(Clone, Debug)]
 pub enum ManagesieveScriptRenameError {
     /// The server refused the rename, NONEXISTENT and ALREADYEXISTS
     /// being the codes to expect, and a plain NO meaning the server
     /// does not know the command.
-    #[error("ManageSieve RENAMESCRIPT failed: {0}")]
     Rejected(ManagesieveCompletion),
     /// The underlying command exchange failed.
-    #[error("ManageSieve RENAMESCRIPT failed: {0}")]
-    Send(#[from] ManagesieveCommandSendError),
+    Send(ManagesieveCommandSendError),
+}
+
+impl fmt::Display for ManagesieveScriptRenameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(completion) => {
+                write!(f, "ManageSieve RENAMESCRIPT failed: {completion}")
+            }
+            Self::Send(_) => f.write_str("ManageSieve RENAMESCRIPT failed"),
+        }
+    }
+}
+
+impl Error for ManagesieveScriptRenameError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Send(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ManagesieveCommandSendError> for ManagesieveScriptRenameError {
+    fn from(err: ManagesieveCommandSendError) -> Self {
+        Self::Send(err)
+    }
 }
 
 /// Sends `RENAMESCRIPT`, renaming the script called `name` to
