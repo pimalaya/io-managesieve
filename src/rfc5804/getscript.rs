@@ -75,9 +75,7 @@ use alloc::{
 use io_free::{io::Io, net::Handle};
 use log::debug;
 
-use crate::{
-    coroutine::ManagesieveIo, rfc5804::response::ManagesieveCompletion, send::*, utils::string,
-};
+use crate::{coroutine::ManagesieveIo, send::*, utils::string};
 
 /// The GETSCRIPT command ([RFC 5804 section 2.9]).
 ///
@@ -101,23 +99,20 @@ impl From<ManagesieveScriptGetCommand> for Vec<u8> {
 /// Failure causes during the ManageSieve GETSCRIPT exchange.
 #[derive(Clone, Debug)]
 pub enum ManagesieveScriptGetError {
-    /// The server refused the command, NONEXISTENT being the code to
-    /// expect for a name that is not there.
-    Rejected(ManagesieveCompletion),
+    /// The command failed, NONEXISTENT being the code to expect of a
+    /// refusal for a name that is not there.
+    Command(ManagesieveCommandError),
     /// The server answered OK without sending the script.
     MissingScript,
-    /// The underlying command exchange failed.
-    Send(ManagesieveCommandSendError),
 }
 
 impl fmt::Display for ManagesieveScriptGetError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Rejected(completion) => write!(f, "ManageSieve GETSCRIPT failed: {completion}"),
+            Self::Command(err) => fmt::Display::fmt(err, f),
             Self::MissingScript => {
                 f.write_str("ManageSieve GETSCRIPT failed: server returned no script")
             }
-            Self::Send(_) => f.write_str("ManageSieve GETSCRIPT failed"),
         }
     }
 }
@@ -125,15 +120,15 @@ impl fmt::Display for ManagesieveScriptGetError {
 impl Error for ManagesieveScriptGetError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Send(err) => Some(err),
-            _ => None,
+            Self::Command(err) => err.source(),
+            Self::MissingScript => None,
         }
     }
 }
 
-impl From<ManagesieveCommandSendError> for ManagesieveScriptGetError {
-    fn from(err: ManagesieveCommandSendError) -> Self {
-        Self::Send(err)
+impl From<ManagesieveCommandError> for ManagesieveScriptGetError {
+    fn from(err: ManagesieveCommandError) -> Self {
+        Self::Command(err)
     }
 }
 
@@ -149,10 +144,7 @@ pub async fn managesieve_script_get<V: ManagesieveIo>(
     };
 
     debug!("send getscript");
-    let response = managesieve_send(io, handle, cmd).await?;
-    let response = response
-        .into_result()
-        .map_err(ManagesieveScriptGetError::Rejected)?;
+    let response = managesieve_send_ok(io, handle, "GETSCRIPT", cmd).await?;
 
     let script = response.data.first().and_then(|line| line.string(0));
 
@@ -217,7 +209,11 @@ mod tests {
         ];
         let err = script(managesieve_script_get(IO, HANDLE, "baz"), &steps).unwrap_err();
 
-        let ManagesieveScriptGetError::Rejected(completion) = err else {
+        let ManagesieveScriptGetError::Command(ManagesieveCommandError {
+            failure: ManagesieveCommandFailure::Rejected(completion),
+            ..
+        }) = &err
+        else {
             panic!("expected Rejected, got {err:?}");
         };
 
@@ -231,7 +227,10 @@ mod tests {
 
         assert!(matches!(
             err,
-            ManagesieveScriptGetError::Send(ManagesieveCommandSendError::Eof)
+            ManagesieveScriptGetError::Command(ManagesieveCommandError {
+                failure: ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof),
+                ..
+            })
         ));
     }
 }

@@ -8,6 +8,10 @@
 //! AUTHENTICATE, whose exchange reads a line at a time to answer each
 //! challenge before the response is over.
 //!
+//! A command with no failure of its own fails with
+//! [`ManagesieveCommandError`], which names it and holds either the NO or
+//! BYE that refused it, or the exchange that failed.
+//!
 //! Responses are framed in the host's read buffer and consumed one
 //! logical line at a time, so the bytes past a completion stay unread for
 //! the next exchange on the stream. The protocol answers one command
@@ -38,8 +42,8 @@ use log::{debug, trace};
 use crate::{
     coroutine::ManagesieveIo,
     rfc5804::response::{
-        MAX_LITERAL, ManagesieveLine, ManagesieveResponse, ManagesieveResponseParseError,
-        ManagesieveStatus,
+        MAX_LITERAL, ManagesieveCompletion, ManagesieveLine, ManagesieveResponse,
+        ManagesieveResponseParseError, ManagesieveStatus,
     },
     utils::{LineScan, escape_byte_string, scan_line},
 };
@@ -109,6 +113,61 @@ impl From<NetError> for ManagesieveCommandSendError {
     }
 }
 
+/// The failure of a command: which one, and how it failed.
+///
+/// It is the error of every command with no failure of its own, and what
+/// the others hold in a variant.
+#[derive(Clone, Debug)]
+pub struct ManagesieveCommandError {
+    /// The command as its failure names it, such as `GETSCRIPT`: a label
+    /// for the message, not a key to match on.
+    pub command: &'static str,
+    /// How the command failed.
+    pub failure: ManagesieveCommandFailure,
+}
+
+impl fmt::Display for ManagesieveCommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let command = self.command;
+
+        match &self.failure {
+            ManagesieveCommandFailure::Rejected(completion) => {
+                write!(f, "ManageSieve {command} failed: {completion}")
+            }
+            ManagesieveCommandFailure::Send(_) => write!(f, "ManageSieve {command} failed"),
+        }
+    }
+}
+
+impl Error for ManagesieveCommandError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match &self.failure {
+            ManagesieveCommandFailure::Rejected(_) => None,
+            ManagesieveCommandFailure::Send(err) => Some(err),
+        }
+    }
+}
+
+impl ManagesieveCommandError {
+    /// The NO or BYE completion the server refused the command with.
+    pub fn rejection(&self) -> Option<&ManagesieveCompletion> {
+        match &self.failure {
+            ManagesieveCommandFailure::Rejected(completion) => Some(completion),
+            ManagesieveCommandFailure::Send(_) => None,
+        }
+    }
+}
+
+/// How a command fails.
+#[derive(Clone, Debug)]
+pub enum ManagesieveCommandFailure {
+    /// The server refused the command with a NO, or closed the session
+    /// with a BYE.
+    Rejected(ManagesieveCompletion),
+    /// The underlying command exchange failed.
+    Send(ManagesieveCommandSendError),
+}
+
 /// Writes `command`, then reads its response.
 ///
 /// The command is serialised whole, literals included, since the
@@ -176,6 +235,27 @@ pub async fn managesieve_response_read<V: ManagesieveIo>(
             return Err(ManagesieveCommandSendError::ResponseTooLarge);
         }
     }
+}
+
+/// Sends `command`, named `name` in its failure, and returns its response
+/// on OK, or the failure of the command: its exchange that failed, or its
+/// NO or BYE.
+pub(crate) async fn managesieve_send_ok<V: ManagesieveIo>(
+    io: Io<V>,
+    handle: Handle,
+    name: &'static str,
+    command: impl Into<Vec<u8>>,
+) -> Result<ManagesieveResponse, ManagesieveCommandError> {
+    let failed = |failure| ManagesieveCommandError {
+        command: name,
+        failure,
+    };
+
+    let sent = managesieve_send(io, handle, command).await;
+    let response = sent.map_err(|err| failed(ManagesieveCommandFailure::Send(err)))?;
+    let accepted = response.into_result();
+
+    accepted.map_err(|completion| failed(ManagesieveCommandFailure::Rejected(completion)))
 }
 
 /// Reads one logical line, a literal resuming it as many times as it

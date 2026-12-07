@@ -72,8 +72,6 @@
 //! println!("{warnings:?}");
 //! ```
 
-use core::{error::Error, fmt};
-
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -84,7 +82,6 @@ use log::debug;
 
 use crate::{
     coroutine::ManagesieveIo,
-    rfc5804::response::ManagesieveCompletion,
     send::*,
     utils::{literal, string},
 };
@@ -112,58 +109,23 @@ impl From<ManagesieveScriptPutCommand> for Vec<u8> {
     }
 }
 
-/// Failure causes during the ManageSieve PUTSCRIPT exchange.
-#[derive(Clone, Debug)]
-pub enum ManagesieveScriptPutError {
-    /// The server refused the script, whether for a syntax error or a
-    /// quota.
-    Rejected(ManagesieveCompletion),
-    /// The underlying command exchange failed.
-    Send(ManagesieveCommandSendError),
-}
-
-impl fmt::Display for ManagesieveScriptPutError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Rejected(completion) => write!(f, "ManageSieve PUTSCRIPT failed: {completion}"),
-            Self::Send(_) => f.write_str("ManageSieve PUTSCRIPT failed"),
-        }
-    }
-}
-
-impl Error for ManagesieveScriptPutError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ManagesieveCommandSendError> for ManagesieveScriptPutError {
-    fn from(err: ManagesieveCommandSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
 /// Sends `PUTSCRIPT`, storing `script` under `name`, and returns the
 /// warning text the server attached to the accepted script, if any.
+///
+/// A NO refuses the script, whether for a syntax error or a quota.
 pub async fn managesieve_script_put<V: ManagesieveIo>(
     io: Io<V>,
     handle: Handle,
     name: &str,
     script: &[u8],
-) -> Result<Option<String>, ManagesieveScriptPutError> {
+) -> Result<Option<String>, ManagesieveCommandError> {
     let cmd = ManagesieveScriptPutCommand {
         name: name.to_string(),
         script: script.to_vec(),
     };
 
     debug!("send putscript");
-    let response = managesieve_send(io, handle, cmd).await?;
-    let response = response
-        .into_result()
-        .map_err(ManagesieveScriptPutError::Rejected)?;
+    let response = managesieve_send_ok(io, handle, "PUTSCRIPT", cmd).await?;
 
     debug!("script stored");
     Ok(response.completion.warnings().map(str::to_string))
@@ -217,7 +179,7 @@ mod tests {
         let put = managesieve_script_put(IO, HANDLE, "foo", b"InvalidSieveCommand\n");
         let err = script(put, &steps).unwrap_err();
 
-        let ManagesieveScriptPutError::Rejected(completion) = err else {
+        let ManagesieveCommandFailure::Rejected(completion) = &err.failure else {
             panic!("expected Rejected, got {err:?}");
         };
 
@@ -230,8 +192,8 @@ mod tests {
         let err = script(managesieve_script_put(IO, HANDLE, "main", b""), &steps).unwrap_err();
 
         assert!(matches!(
-            err,
-            ManagesieveScriptPutError::Send(ManagesieveCommandSendError::Eof)
+            err.failure,
+            ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof)
         ));
     }
 }

@@ -35,12 +35,20 @@ It SHALL take the URL as its only required argument and every optional setting i
 - WHEN `connect` runs against a listening socket
 - THEN it fails with `ProfileUnsupported(NetProfile(3))`, reading `ManageSieve network profile 3 unsupported: the std client connects with profile 0 only`, and the socket accepted no connection
 
+### Requirement: Client error
+`ManagesieveClientError` SHALL hold the failure of every command with no failure of its own in one variant, `Command(ManagesieveCommandError)`, and one variant for each coroutine error of its own shape (`Greeting`, `StartTls`, `Authenticate`, `ScriptGet`, `Raw`, `SessionOpen`), each with a `From`, so `run` takes any coroutine of the crate. A variant holding a coroutine error SHALL print that error's message and return its source: the client error adds no level to the chain.
+
+#### Scenario: A command refused through the client
+- GIVEN each command with no failure of its own, GETSCRIPT and the CAPABILITY following an AUTHENTICATE, answered ``NO (ACTIVE) "in use"`` through a client
+- WHEN its error chain is walked through `source()`
+- THEN it reads `ManageSieve <COMMAND> failed: NO (ACTIVE) in use` alone, naming the command sent, and the connection is kept
+
 ### Requirement: Connection lost
 `ManagesieveClientError::is_connection_lost` SHALL be true for every error after which no command may run on the stream. Those leaving it out of step with the server: a network failure or a read deadline passed, the end of the stream, a line that does not lex or parse, `ResponseTooLarge`, an AUTHENTICATE cancellation not written or whose reply was not read whole (`CancelFailed`), a challenge left unanswered (`InvalidChallenge`), a greeting or a STARTTLS OK carrying more bytes, a failed connect or TLS upgrade, a failure of the implementor's transport, and `ConnectionLost`. And those ending the session: a BYE completion, whichever command or step of the session opening it answered, and an AUTHENTICATE the server accepted while the client refused its final answer (`Unverified`). It SHALL be false for a NO read whole, for a refusal before any write, for an OK ending AUTHENTICATE early (`UnexpectedOk`) and for a mechanism's failure on a challenge, cancelled properly.
 
-Every variant of `ManagesieveAuthenticateError` SHALL be classed by name, with no wildcard over them. The raw passthrough returns a BYE in its response, not in an error: its caller reads the status.
+Every variant of `ManagesieveClientError`, and of each coroutine error it holds, SHALL be classed by name, with no wildcard over them. The raw passthrough returns a BYE in its response, not in an error: its caller reads the status.
 
-`ManagesieveClientStd` SHALL refuse every command after such an error with `ManagesieveClientError::ConnectionLost`, without writing it, until a new client connects. The client traits SHALL document that an application implementing `run` on its own host does the same, with `is_connection_lost`.
+`ManagesieveClientStd` SHALL refuse every command after such an error with `ManagesieveClientError::ConnectionLost`, without writing it, until a new client connects. The client traits SHALL document that an application implementing `run` on its own host does the same, with `is_connection_lost`. `ManagesieveClientAsync` SHALL document as well that a `run` future dropped before it completes leaves the response of its command on the stream: its implementation opens a new stream, or refuses the next command as io-free's `RunGuard` does.
 
 #### Scenario: A response late past the read deadline
 - GIVEN a command failing at its read deadline, its response arriving after

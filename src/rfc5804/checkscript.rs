@@ -66,8 +66,6 @@
 //! println!("{warnings:?}");
 //! ```
 
-use core::{error::Error, fmt};
-
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -76,9 +74,7 @@ use alloc::{
 use io_free::{io::Io, net::Handle};
 use log::debug;
 
-use crate::{
-    coroutine::ManagesieveIo, rfc5804::response::ManagesieveCompletion, send::*, utils::literal,
-};
+use crate::{coroutine::ManagesieveIo, send::*, utils::literal};
 
 /// The CHECKSCRIPT command ([RFC 5804 section 2.12]).
 ///
@@ -99,56 +95,23 @@ impl From<ManagesieveScriptCheckCommand> for Vec<u8> {
     }
 }
 
-/// Failure causes during the ManageSieve CHECKSCRIPT exchange.
-#[derive(Clone, Debug)]
-pub enum ManagesieveScriptCheckError {
-    /// The server refused the script, or does not know the command.
-    Rejected(ManagesieveCompletion),
-    /// The underlying command exchange failed.
-    Send(ManagesieveCommandSendError),
-}
-
-impl fmt::Display for ManagesieveScriptCheckError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Rejected(completion) => write!(f, "ManageSieve CHECKSCRIPT failed: {completion}"),
-            Self::Send(_) => f.write_str("ManageSieve CHECKSCRIPT failed"),
-        }
-    }
-}
-
-impl Error for ManagesieveScriptCheckError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ManagesieveCommandSendError> for ManagesieveScriptCheckError {
-    fn from(err: ManagesieveCommandSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
 /// Sends `CHECKSCRIPT`, compiling `script` without storing it, and
 /// returns the warning text the server attached to a valid script, if
 /// any.
+///
+/// A NO means the server refused the script, or does not know the
+/// command.
 pub async fn managesieve_script_check<V: ManagesieveIo>(
     io: Io<V>,
     handle: Handle,
     script: &[u8],
-) -> Result<Option<String>, ManagesieveScriptCheckError> {
+) -> Result<Option<String>, ManagesieveCommandError> {
     let cmd = ManagesieveScriptCheckCommand {
         script: script.to_vec(),
     };
 
     debug!("send checkscript");
-    let response = managesieve_send(io, handle, cmd).await?;
-    let response = response
-        .into_result()
-        .map_err(ManagesieveScriptCheckError::Rejected)?;
+    let response = managesieve_send_ok(io, handle, "CHECKSCRIPT", cmd).await?;
 
     debug!("script compiles");
     Ok(response.completion.warnings().map(str::to_string))
@@ -204,7 +167,7 @@ mod tests {
         let check = managesieve_script_check(IO, HANDLE, b"InvalidSieveCommand\n");
         let err = script(check, &steps).unwrap_err();
 
-        let ManagesieveScriptCheckError::Rejected(completion) = err else {
+        let ManagesieveCommandFailure::Rejected(completion) = &err.failure else {
             panic!("expected Rejected, got {err:?}");
         };
 
@@ -217,8 +180,8 @@ mod tests {
         let err = script(managesieve_script_check(IO, HANDLE, b""), &steps).unwrap_err();
 
         assert!(matches!(
-            err,
-            ManagesieveScriptCheckError::Send(ManagesieveCommandSendError::Eof)
+            err.failure,
+            ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof)
         ));
     }
 }

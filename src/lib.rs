@@ -100,7 +100,11 @@
 //! VERSION capability naming the specification rather than a wire
 //! format). Coroutine errors normalise to the shape "ManageSieve
 //! COMMAND failed: cause", and RFC wire tokens (mechanism names,
-//! capability names, response codes) keep their exact spelling.
+//! capability names, response codes) keep their exact spelling. A
+//! command with no failure of its own fails with
+//! [`send::ManagesieveCommandError`], which names it; the others
+//! declare their own error, holding that one when they run on the same
+//! exchange.
 //!
 //! [RFC 5804]: https://www.rfc-editor.org/rfc/rfc5804
 

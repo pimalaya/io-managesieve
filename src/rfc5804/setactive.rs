@@ -63,8 +63,6 @@
 //! };
 //! ```
 
-use core::{error::Error, fmt};
-
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -73,9 +71,7 @@ use alloc::{
 use io_free::{io::Io, net::Handle};
 use log::debug;
 
-use crate::{
-    coroutine::ManagesieveIo, rfc5804::response::ManagesieveCompletion, send::*, utils::string,
-};
+use crate::{coroutine::ManagesieveIo, send::*, utils::string};
 
 /// The SETACTIVE command ([RFC 5804 section 2.8]).
 ///
@@ -97,56 +93,22 @@ impl From<ManagesieveScriptActivateCommand> for Vec<u8> {
     }
 }
 
-/// Failure causes during the ManageSieve SETACTIVE exchange.
-#[derive(Clone, Debug)]
-pub enum ManagesieveScriptActivateError {
-    /// The server refused the change, NONEXISTENT being the code to
-    /// expect for a name that is not there.
-    Rejected(ManagesieveCompletion),
-    /// The underlying command exchange failed.
-    Send(ManagesieveCommandSendError),
-}
-
-impl fmt::Display for ManagesieveScriptActivateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Rejected(completion) => write!(f, "ManageSieve SETACTIVE failed: {completion}"),
-            Self::Send(_) => f.write_str("ManageSieve SETACTIVE failed"),
-        }
-    }
-}
-
-impl Error for ManagesieveScriptActivateError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ManagesieveCommandSendError> for ManagesieveScriptActivateError {
-    fn from(err: ManagesieveCommandSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
 /// Sends `SETACTIVE`, activating the script called `name`, or
 /// deactivating whichever script is active when given [`None`].
+///
+/// NONEXISTENT is the code to expect of a refusal for a name that is not
+/// there.
 pub async fn managesieve_script_activate<V: ManagesieveIo>(
     io: Io<V>,
     handle: Handle,
     name: Option<&str>,
-) -> Result<(), ManagesieveScriptActivateError> {
+) -> Result<(), ManagesieveCommandError> {
     let cmd = ManagesieveScriptActivateCommand {
         name: name.map(ToString::to_string),
     };
 
     debug!("send setactive");
-    let response = managesieve_send(io, handle, cmd).await?;
-    response
-        .into_result()
-        .map_err(ManagesieveScriptActivateError::Rejected)?;
+    managesieve_send_ok(io, handle, "SETACTIVE", cmd).await?;
 
     debug!("active script set");
     Ok(())
@@ -187,7 +149,7 @@ mod tests {
         ];
         let err = script(managesieve_script_activate(IO, HANDLE, Some("baz")), &steps).unwrap_err();
 
-        let ManagesieveScriptActivateError::Rejected(completion) = err else {
+        let ManagesieveCommandFailure::Rejected(completion) = &err.failure else {
             panic!("expected Rejected, got {err:?}");
         };
 
@@ -204,8 +166,8 @@ mod tests {
         .unwrap_err();
 
         assert!(matches!(
-            err,
-            ManagesieveScriptActivateError::Send(ManagesieveCommandSendError::Eof)
+            err.failure,
+            ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof)
         ));
     }
 }

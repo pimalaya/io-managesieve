@@ -113,7 +113,7 @@ use crate::{
         starttls::*,
         unauthenticate::*,
     },
-    send::ManagesieveCommandSendError,
+    send::{ManagesieveCommandError, ManagesieveCommandFailure, ManagesieveCommandSendError},
     session::*,
 };
 
@@ -124,36 +124,17 @@ pub use connect::ManagesieveClientStdConnectOptions;
 /// Errors returned by the client surfaces.
 #[derive(Debug)]
 pub enum ManagesieveClientError {
+    /// A command failed, one of those with no failure of their own: its
+    /// `command` field names it.
+    Command(ManagesieveCommandError),
     /// The greeting coroutine failed.
     Greeting(ManagesieveGreetingGetError),
-    /// The CAPABILITY coroutine failed.
-    Capability(ManagesieveCapabilityGetError),
     /// The STARTTLS coroutine failed.
     StartTls(ManagesieveStartTlsError),
     /// The AUTHENTICATE coroutine failed.
     Authenticate(ManagesieveAuthenticateError),
-    /// The LOGOUT coroutine failed.
-    Logout(ManagesieveLogoutError),
-    /// The NOOP coroutine failed.
-    Noop(ManagesieveNoopError),
-    /// The UNAUTHENTICATE coroutine failed.
-    Unauthenticate(ManagesieveUnauthenticateError),
-    /// The HAVESPACE coroutine failed.
-    HaveSpace(ManagesieveHaveSpaceError),
-    /// The LISTSCRIPTS coroutine failed.
-    ScriptList(ManagesieveScriptListError),
     /// The GETSCRIPT coroutine failed.
     ScriptGet(ManagesieveScriptGetError),
-    /// The PUTSCRIPT coroutine failed.
-    ScriptPut(ManagesieveScriptPutError),
-    /// The CHECKSCRIPT coroutine failed.
-    ScriptCheck(ManagesieveScriptCheckError),
-    /// The SETACTIVE coroutine failed.
-    ScriptActivate(ManagesieveScriptActivateError),
-    /// The DELETESCRIPT coroutine failed.
-    ScriptDelete(ManagesieveScriptDeleteError),
-    /// The RENAMESCRIPT coroutine failed.
-    ScriptRename(ManagesieveScriptRenameError),
     /// The raw passthrough coroutine failed.
     Raw(ManagesieveRawError),
     /// The session-opening coroutine failed.
@@ -189,21 +170,11 @@ pub enum ManagesieveClientError {
 impl fmt::Display for ManagesieveClientError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Command(err) => fmt::Display::fmt(err, f),
             Self::Greeting(err) => fmt::Display::fmt(err, f),
-            Self::Capability(err) => fmt::Display::fmt(err, f),
             Self::StartTls(err) => fmt::Display::fmt(err, f),
             Self::Authenticate(err) => fmt::Display::fmt(err, f),
-            Self::Logout(err) => fmt::Display::fmt(err, f),
-            Self::Noop(err) => fmt::Display::fmt(err, f),
-            Self::Unauthenticate(err) => fmt::Display::fmt(err, f),
-            Self::HaveSpace(err) => fmt::Display::fmt(err, f),
-            Self::ScriptList(err) => fmt::Display::fmt(err, f),
             Self::ScriptGet(err) => fmt::Display::fmt(err, f),
-            Self::ScriptPut(err) => fmt::Display::fmt(err, f),
-            Self::ScriptCheck(err) => fmt::Display::fmt(err, f),
-            Self::ScriptActivate(err) => fmt::Display::fmt(err, f),
-            Self::ScriptDelete(err) => fmt::Display::fmt(err, f),
-            Self::ScriptRename(err) => fmt::Display::fmt(err, f),
             Self::Raw(err) => fmt::Display::fmt(err, f),
             Self::SessionOpen(err) => fmt::Display::fmt(err, f),
             Self::AlpnConflict { tls, session } => write!(
@@ -226,21 +197,11 @@ impl fmt::Display for ManagesieveClientError {
 impl Error for ManagesieveClientError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
+            Self::Command(err) => err.source(),
             Self::Greeting(err) => err.source(),
-            Self::Capability(err) => err.source(),
             Self::StartTls(err) => err.source(),
             Self::Authenticate(err) => err.source(),
-            Self::Logout(err) => err.source(),
-            Self::Noop(err) => err.source(),
-            Self::Unauthenticate(err) => err.source(),
-            Self::HaveSpace(err) => err.source(),
-            Self::ScriptList(err) => err.source(),
             Self::ScriptGet(err) => err.source(),
-            Self::ScriptPut(err) => err.source(),
-            Self::ScriptCheck(err) => err.source(),
-            Self::ScriptActivate(err) => err.source(),
-            Self::ScriptDelete(err) => err.source(),
-            Self::ScriptRename(err) => err.source(),
             Self::Raw(err) => err.source(),
             Self::SessionOpen(err) => err.source(),
             Self::Transport(err) => err.source(),
@@ -249,15 +210,15 @@ impl Error for ManagesieveClientError {
     }
 }
 
-impl From<ManagesieveGreetingGetError> for ManagesieveClientError {
-    fn from(err: ManagesieveGreetingGetError) -> Self {
-        Self::Greeting(err)
+impl From<ManagesieveCommandError> for ManagesieveClientError {
+    fn from(err: ManagesieveCommandError) -> Self {
+        Self::Command(err)
     }
 }
 
-impl From<ManagesieveCapabilityGetError> for ManagesieveClientError {
-    fn from(err: ManagesieveCapabilityGetError) -> Self {
-        Self::Capability(err)
+impl From<ManagesieveGreetingGetError> for ManagesieveClientError {
+    fn from(err: ManagesieveGreetingGetError) -> Self {
+        Self::Greeting(err)
     }
 }
 
@@ -273,69 +234,9 @@ impl From<ManagesieveAuthenticateError> for ManagesieveClientError {
     }
 }
 
-impl From<ManagesieveLogoutError> for ManagesieveClientError {
-    fn from(err: ManagesieveLogoutError) -> Self {
-        Self::Logout(err)
-    }
-}
-
-impl From<ManagesieveNoopError> for ManagesieveClientError {
-    fn from(err: ManagesieveNoopError) -> Self {
-        Self::Noop(err)
-    }
-}
-
-impl From<ManagesieveUnauthenticateError> for ManagesieveClientError {
-    fn from(err: ManagesieveUnauthenticateError) -> Self {
-        Self::Unauthenticate(err)
-    }
-}
-
-impl From<ManagesieveHaveSpaceError> for ManagesieveClientError {
-    fn from(err: ManagesieveHaveSpaceError) -> Self {
-        Self::HaveSpace(err)
-    }
-}
-
-impl From<ManagesieveScriptListError> for ManagesieveClientError {
-    fn from(err: ManagesieveScriptListError) -> Self {
-        Self::ScriptList(err)
-    }
-}
-
 impl From<ManagesieveScriptGetError> for ManagesieveClientError {
     fn from(err: ManagesieveScriptGetError) -> Self {
         Self::ScriptGet(err)
-    }
-}
-
-impl From<ManagesieveScriptPutError> for ManagesieveClientError {
-    fn from(err: ManagesieveScriptPutError) -> Self {
-        Self::ScriptPut(err)
-    }
-}
-
-impl From<ManagesieveScriptCheckError> for ManagesieveClientError {
-    fn from(err: ManagesieveScriptCheckError) -> Self {
-        Self::ScriptCheck(err)
-    }
-}
-
-impl From<ManagesieveScriptActivateError> for ManagesieveClientError {
-    fn from(err: ManagesieveScriptActivateError) -> Self {
-        Self::ScriptActivate(err)
-    }
-}
-
-impl From<ManagesieveScriptDeleteError> for ManagesieveClientError {
-    fn from(err: ManagesieveScriptDeleteError) -> Self {
-        Self::ScriptDelete(err)
-    }
-}
-
-impl From<ManagesieveScriptRenameError> for ManagesieveClientError {
-    fn from(err: ManagesieveScriptRenameError) -> Self {
-        Self::ScriptRename(err)
     }
 }
 
@@ -404,11 +305,22 @@ impl ManagesieveClientError {
         match self {
             Self::ConnectionLost
             | Self::Transport(_)
-            | Self::Greeting(Greeting::Injection)
-            | Self::StartTls(StartTls::Injection)
-            | Self::SessionOpen(
-                Session::Greeting(Greeting::Injection) | Session::StartTls(StartTls::Injection),
-            ) => true,
+            | Self::Raw(ManagesieveRawError::Send(_))
+            | Self::SessionOpen(Session::Net(_)) => true,
+            Self::Command(err) | Self::ScriptGet(ManagesieveScriptGetError::Command(err)) => {
+                match &err.failure {
+                    ManagesieveCommandFailure::Send(_) => true,
+                    ManagesieveCommandFailure::Rejected(_) => false,
+                }
+            }
+            Self::Greeting(err) | Self::SessionOpen(Session::Greeting(err)) => match err {
+                Greeting::Injection | Greeting::Send(_) => true,
+                Greeting::Rejected(_) => false,
+            },
+            Self::StartTls(err) | Self::SessionOpen(Session::StartTls(err)) => match err {
+                StartTls::Injection | StartTls::Send(_) => true,
+                StartTls::Rejected(_) => false,
+            },
             Self::Authenticate(err) | Self::SessionOpen(Session::Authenticate(err)) => match err {
                 Auth::InvalidChallenge
                 | Auth::CancelFailed { .. }
@@ -425,14 +337,28 @@ impl ManagesieveClientError {
                 | Auth::Plain(_)
                 | Auth::Oauthbearer(_)
                 | Auth::Xoauth2(_) => false,
-                Auth::Capability(ManagesieveCapabilityGetError::Rejected(_)) => false,
-                Auth::Capability(ManagesieveCapabilityGetError::Send(_)) => true,
+                Auth::Capability(err) => match &err.failure {
+                    ManagesieveCommandFailure::Send(_) => true,
+                    ManagesieveCommandFailure::Rejected(_) => false,
+                },
                 #[cfg(feature = "cram-md5")]
                 Auth::CramMd5(_) => false,
                 #[cfg(feature = "scram")]
                 Auth::Scram(_) => false,
             },
-            _ => false,
+            Self::ScriptGet(ManagesieveScriptGetError::MissingScript)
+            | Self::SessionOpen(
+                Session::StartTlsOverTls
+                | Session::StartTlsOverUnix
+                | Session::StartTlsUnsupported
+                | Session::CleartextAuth(_),
+            )
+            | Self::AlpnConflict { .. }
+            | Self::ProfileUnsupported(_) => false,
+            #[cfg(feature = "url")]
+            Self::SessionOpen(Session::UrlMissingHost(_) | Session::UrlUnsupportedScheme(..)) => {
+                false
+            }
         }
     }
 
@@ -440,37 +366,33 @@ impl ManagesieveClientError {
     /// step of the session opening.
     fn rejection(&self) -> Option<&ManagesieveCompletion> {
         use ManagesieveAuthenticateError as Auth;
-        use ManagesieveCapabilityGetError as Capability;
         use ManagesieveGreetingGetError as Greeting;
         use ManagesieveSessionOpenError as Session;
         use ManagesieveStartTlsError as StartTls;
 
         match self {
+            Self::Command(err)
+            | Self::ScriptGet(ManagesieveScriptGetError::Command(err))
+            | Self::Authenticate(Auth::Capability(err))
+            | Self::SessionOpen(Session::Authenticate(Auth::Capability(err))) => err.rejection(),
             Self::Greeting(Greeting::Rejected(completion))
-            | Self::Capability(Capability::Rejected(completion))
             | Self::StartTls(StartTls::Rejected(completion))
-            | Self::Authenticate(
-                Auth::Rejected(completion) | Auth::Capability(Capability::Rejected(completion)),
-            )
-            | Self::Logout(ManagesieveLogoutError::Rejected(completion))
-            | Self::Noop(ManagesieveNoopError::Rejected(completion))
-            | Self::Unauthenticate(ManagesieveUnauthenticateError::Rejected(completion))
-            | Self::HaveSpace(ManagesieveHaveSpaceError::Rejected(completion))
-            | Self::ScriptList(ManagesieveScriptListError::Rejected(completion))
-            | Self::ScriptGet(ManagesieveScriptGetError::Rejected(completion))
-            | Self::ScriptPut(ManagesieveScriptPutError::Rejected(completion))
-            | Self::ScriptCheck(ManagesieveScriptCheckError::Rejected(completion))
-            | Self::ScriptActivate(ManagesieveScriptActivateError::Rejected(completion))
-            | Self::ScriptDelete(ManagesieveScriptDeleteError::Rejected(completion))
-            | Self::ScriptRename(ManagesieveScriptRenameError::Rejected(completion))
+            | Self::Authenticate(Auth::Rejected(completion))
             | Self::SessionOpen(
                 Session::Greeting(Greeting::Rejected(completion))
                 | Session::StartTls(StartTls::Rejected(completion))
-                | Session::Authenticate(
-                    Auth::Rejected(completion) | Auth::Capability(Capability::Rejected(completion)),
-                ),
+                | Session::Authenticate(Auth::Rejected(completion)),
             ) => Some(completion),
-            _ => None,
+            Self::Greeting(_)
+            | Self::StartTls(_)
+            | Self::Authenticate(_)
+            | Self::ScriptGet(_)
+            | Self::Raw(_)
+            | Self::SessionOpen(_)
+            | Self::AlpnConflict { .. }
+            | Self::ProfileUnsupported(_)
+            | Self::Transport(_)
+            | Self::ConnectionLost => None,
         }
     }
 }
@@ -574,9 +496,15 @@ macro_rules! managesieve_client_commands {
         /// handle.
         ///
         /// An implementation of [`run`] refuses every command once one lost
-        /// the connection, as [`ManagesieveClient`] says.
+        /// the connection, as [`ManagesieveClient`] says. A [`run`] future
+        /// dropped before it completes (a timeout, a `select`) leaves the
+        /// response of its command on the stream, so an implementation must
+        /// not run the next command on it: it opens a new stream, or
+        /// refuses with io-free's [`RunGuard`], returned as a lost
+        /// connection.
         ///
         /// [`run`]: Self::run
+        /// [`RunGuard`]: io_free::run::RunGuard
         pub trait ManagesieveClientAsync: Send {
             /// Runs a coroutine to completion, answering its read and
             /// write requests against the transport.
@@ -904,7 +832,7 @@ mod tests {
         rfc5804::response::{
             ManagesieveCompletion, ManagesieveResponseParseError, ManagesieveStatus,
         },
-        send::ManagesieveCommandSendError,
+        send::{ManagesieveCommandError, ManagesieveCommandFailure, ManagesieveCommandSendError},
     };
 
     const AUTH_PLAIN: &[u8] = b"AUTHENTICATE \"PLAIN\" \"AGFsaWNlAHNlY3JldA==\"\r\n";
@@ -939,9 +867,12 @@ mod tests {
         assert!(
             matches!(
                 err,
-                ManagesieveClientError::Noop(ManagesieveNoopError::Send(
-                    ManagesieveCommandSendError::Net(NetError::TimedOut)
-                ))
+                ManagesieveClientError::Command(ManagesieveCommandError {
+                    command: "NOOP",
+                    failure: ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Net(
+                        NetError::TimedOut
+                    )),
+                })
             ),
             "{err:?}"
         );
@@ -1017,9 +948,12 @@ mod tests {
         assert!(
             matches!(
                 err,
-                ManagesieveClientError::ScriptPut(ManagesieveScriptPutError::Send(
-                    ManagesieveCommandSendError::Net(NetError::TimedOut)
-                ))
+                ManagesieveClientError::Command(ManagesieveCommandError {
+                    command: "PUTSCRIPT",
+                    failure: ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Net(
+                        NetError::TimedOut
+                    )),
+                })
             ),
             "{err:?}"
         );
@@ -1291,8 +1225,10 @@ mod tests {
         assert!(
             matches!(
                 &err,
-                ManagesieveClientError::Noop(ManagesieveNoopError::Rejected(completion))
-                    if completion.status == ManagesieveStatus::Bye
+                ManagesieveClientError::Command(ManagesieveCommandError {
+                    command: "NOOP",
+                    failure: ManagesieveCommandFailure::Rejected(completion),
+                }) if completion.status == ManagesieveStatus::Bye
             ),
             "{err:?}"
         );
@@ -1528,7 +1464,13 @@ mod tests {
     /// responses of a session still open.
     #[test]
     fn the_connection_is_lost_out_of_step_or_closed_only() {
-        let send = |err| ManagesieveClientError::from(ManagesieveNoopError::Send(err));
+        let noop = |failure| {
+            ManagesieveClientError::from(ManagesieveCommandError {
+                command: "NOOP",
+                failure,
+            })
+        };
+        let send = |err| noop(ManagesieveCommandFailure::Send(err));
         let plain = || ManagesieveAuthenticateError::Plain(SaslPlainError::UnexpectedChallenge);
         let cancel = ManagesieveAuthenticateError::CancelFailed {
             failure: Box::new(plain()),
@@ -1549,24 +1491,34 @@ mod tests {
             ManagesieveClientError::from(cancel),
             ManagesieveClientError::from(ManagesieveAuthenticateError::InvalidChallenge),
             ManagesieveClientError::from(ManagesieveSessionOpenError::from(
-                ManagesieveAuthenticateError::Capability(ManagesieveCapabilityGetError::Send(
-                    ManagesieveCommandSendError::Eof,
-                )),
+                ManagesieveAuthenticateError::Capability(ManagesieveCommandError {
+                    command: "CAPABILITY",
+                    failure: ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof),
+                }),
             )),
             ManagesieveClientError::from(ManagesieveStartTlsError::Injection),
             ManagesieveClientError::from(ManagesieveGreetingGetError::Injection),
             ManagesieveClientError::from(ManagesieveSessionOpenError::Net(NetError::Interrupted)),
             ManagesieveClientError::Transport(Box::from("socket gone")),
             ManagesieveClientError::ConnectionLost,
-            ManagesieveClientError::from(ManagesieveNoopError::Rejected(completion(
+            noop(ManagesieveCommandFailure::Rejected(completion(
                 ManagesieveStatus::Bye,
             ))),
+            ManagesieveClientError::from(ManagesieveGreetingGetError::Send(
+                ManagesieveCommandSendError::Eof,
+            )),
+            ManagesieveClientError::from(ManagesieveStartTlsError::Send(
+                ManagesieveCommandSendError::Eof,
+            )),
+            ManagesieveClientError::from(ManagesieveRawError::Send(
+                ManagesieveCommandSendError::Eof,
+            )),
         ] {
             assert!(err.is_connection_lost(), "{err:?}");
         }
 
         for err in [
-            ManagesieveClientError::from(ManagesieveNoopError::Rejected(completion(
+            noop(ManagesieveCommandFailure::Rejected(completion(
                 ManagesieveStatus::No,
             ))),
             ManagesieveClientError::from(plain()),
@@ -1575,8 +1527,150 @@ mod tests {
                 SaslMechanism::Gssapi,
             )),
             ManagesieveClientError::from(ManagesieveSessionOpenError::StartTlsUnsupported),
+            ManagesieveClientError::from(ManagesieveGreetingGetError::Rejected(completion(
+                ManagesieveStatus::No,
+            ))),
+            ManagesieveClientError::from(ManagesieveStartTlsError::Rejected(completion(
+                ManagesieveStatus::No,
+            ))),
+            ManagesieveClientError::from(ManagesieveScriptGetError::MissingScript),
+            ManagesieveClientError::from(ManagesieveSessionOpenError::StartTlsOverTls),
+            ManagesieveClientError::from(ManagesieveSessionOpenError::StartTlsOverUnix),
+            ManagesieveClientError::from(ManagesieveSessionOpenError::CleartextAuth(
+                SaslMechanism::Plain,
+            )),
+            ManagesieveClientError::from(ManagesieveSessionOpenError::UrlMissingHost(
+                String::from("sieve:"),
+            )),
+            ManagesieveClientError::AlpnConflict {
+                tls: Vec::new(),
+                session: Vec::new(),
+            },
         ] {
             assert!(!err.is_connection_lost(), "{err:?}");
+        }
+    }
+
+    /// Every command with no failure of its own, GETSCRIPT and the
+    /// capabilities AUTHENTICATE reads back, each refused with a NO, ended
+    /// by a BYE, then failing on its read: the failure names its command,
+    /// says each level of its chain once, and loses the connection on the
+    /// BYE and on the failed read only.
+    #[test]
+    fn a_failed_command_names_itself_and_says_each_level_once() {
+        const COMMANDS: [&str; 13] = [
+            "CAPABILITY",
+            "CAPABILITY",
+            "LOGOUT",
+            "NOOP",
+            "UNAUTHENTICATE",
+            "HAVESPACE",
+            "LISTSCRIPTS",
+            "GETSCRIPT",
+            "PUTSCRIPT",
+            "CHECKSCRIPT",
+            "SETACTIVE",
+            "DELETESCRIPT",
+            "RENAMESCRIPT",
+        ];
+
+        let fail = |answer: Step<'static>| {
+            let steps = [
+                Write(b"CAPABILITY\r\n"),
+                answer.clone(),
+                Write(AUTH_PLAIN),
+                Read(b"OK\r\n"),
+                Write(b"CAPABILITY\r\n"),
+                answer.clone(),
+                Write(b"LOGOUT\r\n"),
+                answer.clone(),
+                Write(b"NOOP\r\n"),
+                answer.clone(),
+                Write(b"UNAUTHENTICATE\r\n"),
+                answer.clone(),
+                Write(b"HAVESPACE \"main\" 1\r\n"),
+                answer.clone(),
+                Write(b"LISTSCRIPTS\r\n"),
+                answer.clone(),
+                Write(b"GETSCRIPT \"main\"\r\n"),
+                answer.clone(),
+                Write(b"PUTSCRIPT \"main\" {1+}\r\n#\r\n"),
+                answer.clone(),
+                Write(b"CHECKSCRIPT {1+}\r\n#\r\n"),
+                answer.clone(),
+                Write(b"SETACTIVE \"main\"\r\n"),
+                answer.clone(),
+                Write(b"DELETESCRIPT \"main\"\r\n"),
+                answer.clone(),
+                Write(b"RENAMESCRIPT \"main\" \"old\"\r\n"),
+                answer,
+            ];
+            let mut client = Scripted::new(&steps);
+
+            let refresh = ManagesieveAuthenticateOptions {
+                ensure_capabilities: true,
+                ..inline()
+            };
+
+            let errs = [
+                client.capability().unwrap_err(),
+                client.authenticate(plain(), refresh).unwrap_err(),
+                client.logout().unwrap_err(),
+                client.noop(None).unwrap_err(),
+                client.unauthenticate().unwrap_err(),
+                client.have_space("main", 1).unwrap_err(),
+                client.script_list().unwrap_err(),
+                client.script_get("main").unwrap_err(),
+                client.script_put("main", b"#").unwrap_err(),
+                client.script_check(b"#").unwrap_err(),
+                client.script_activate(Some("main")).unwrap_err(),
+                client.script_delete("main").unwrap_err(),
+                client.script_rename("main", "old").unwrap_err(),
+            ];
+            client.finish();
+
+            errs
+        };
+
+        let cases: [(Step<'static>, &[&str], bool); 3] = [
+            (
+                Read(b"NO (ACTIVE) \"in use\"\r\n"),
+                &[": NO (ACTIVE) in use"],
+                false,
+            ),
+            (
+                Read(b"BYE \"shutting down\"\r\n"),
+                &[": BYE shutting down"],
+                true,
+            ),
+            (
+                Fail(NetError::TimedOut),
+                &[
+                    "",
+                    "ManageSieve command failed",
+                    "Network request timed out",
+                ],
+                true,
+            ),
+        ];
+
+        for (answer, levels, lost) in cases {
+            for (err, command) in fail(answer).iter().zip(COMMANDS) {
+                let mut expected =
+                    alloc::vec![format!("ManageSieve {command} failed{}", levels[0])];
+                expected.extend(levels[1..].iter().map(ToString::to_string));
+
+                let mut chain = Vec::new();
+                let mut level: Option<&dyn Error> = Some(err);
+
+                while let Some(err) = level {
+                    chain.push(err.to_string());
+                    level = err.source();
+                }
+
+                assert_eq!(chain, expected);
+                assert_eq!(err.is_connection_lost(), lost, "{err:?}");
+            }
         }
     }
 

@@ -11,7 +11,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - Raised the minimum supported Rust version to 1.92, the single MSRV of the Pimalaya io-* family.
 - **BREAKING**: Ported the client onto [io-free](https://github.com/pimalaya/io-free).
 
-  Every coroutine is now an `async fn(io, handle, ...)` asking network requests of a vocabulary a host answers, in place of `ManagesieveCoroutine::resume(Option<&[u8]>)` with the `WantsRead` and `WantsWrite` yields. `ManagesieveFooBar::new(..)` becomes `managesieve_foo_bar(io, handle, ..)` (`ManagesieveScriptGet` is `managesieve_script_get`, `ManagesieveStartTls` is `managesieve_start_tls`, `ManagesieveAuthenticate` is `managesieve_authenticate`, and so on); commands, errors, options and outputs keep their names. `coroutine::Managesieve` is the vocabulary of the commands, `ManagesieveIo` and `ManagesieveSessionIo` the bounds a host's own vocabulary meets. `ManagesieveCoroutine`, `ManagesieveCoroutineState`, the 0.6.0 `ManagesieveYield` enum and the `managesieve_try!` macro are gone.
+  Every coroutine is now an `async fn(io, handle, ...)` asking network requests of a vocabulary a host answers, in place of `ManagesieveCoroutine::resume(Option<&[u8]>)` with the `WantsRead` and `WantsWrite` yields. `ManagesieveFooBar::new(..)` becomes `managesieve_foo_bar(io, handle, ..)` (`ManagesieveScriptGet` is `managesieve_script_get`, `ManagesieveStartTls` is `managesieve_start_tls`, `ManagesieveAuthenticate` is `managesieve_authenticate`, and so on); commands, options and outputs keep their names, and so do the errors but those of the eleven commands with no failure of their own (`ManagesieveCommandError`, below). `coroutine::Managesieve` is the vocabulary of the commands, `ManagesieveIo` and `ManagesieveSessionIo` the bounds a host's own vocabulary meets. `ManagesieveCoroutine`, `ManagesieveCoroutineState`, the 0.6.0 `ManagesieveYield` enum and the `managesieve_try!` macro are gone.
 
 - **BREAKING**: Embedded io-free's whole network group in `coroutine::Managesieve` (`Net(group io_free::net_group)`).
 
@@ -48,6 +48,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 - **BREAKING**: Narrowed `UrlMissingHost` and `UrlUnsupportedScheme` of `session::ManagesieveSessionOpenError` to the scheme, host and port of the URL, as io-imap's are.
 
   They are the errors of `ManagesieveSessionTransport::from_url`, and held and printed the whole URL, its userinfo, password included.
+
+- **BREAKING**: Replaced the error enums of the eleven commands with no failure of their own with `send::ManagesieveCommandError`.
+
+  `ManagesieveCapabilityGetError`, `ManagesieveLogoutError`, `ManagesieveNoopError`, `ManagesieveUnauthenticateError`, `ManagesieveHaveSpaceError`, `ManagesieveScriptListError`, `ManagesieveScriptPutError`, `ManagesieveScriptCheckError`, `ManagesieveScriptActivateError`, `ManagesieveScriptDeleteError` and `ManagesieveScriptRenameError` are gone. Their coroutines fail with `ManagesieveCommandError { command, failure }`, `command` naming the command in the message and `failure` being `ManagesieveCommandFailure::Rejected(completion)` or `Send(err)`. The messages and their sources are the same.
+
+- **BREAKING**: Replaced the eleven variants `ManagesieveClientError` held for those commands with `ManagesieveClientError::Command(ManagesieveCommandError)`.
+
+  `Capability`, `Logout`, `Noop`, `Unauthenticate`, `HaveSpace`, `ScriptList`, `ScriptPut`, `ScriptCheck`, `ScriptActivate`, `ScriptDelete` and `ScriptRename` are gone: `ManagesieveClientError::Noop(ManagesieveNoopError::Rejected(completion))` is matched as `ManagesieveClientError::Command(err)`, its completion read with `err.rejection()` or from `err.failure`.
+
+- **BREAKING**: Replaced `Rejected` and `Send` of `ManagesieveScriptGetError` with `Command(ManagesieveCommandError)`.
+
+- **BREAKING**: Changed `ManagesieveAuthenticateError::Capability` to hold a `ManagesieveCommandError`.
 
 - Wrote every error by hand, dropping the `thiserror` dependency, and made each message say its own level once.
 

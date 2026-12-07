@@ -63,8 +63,6 @@
 //! };
 //! ```
 
-use core::{error::Error, fmt};
-
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -73,9 +71,7 @@ use alloc::{
 use io_free::{io::Io, net::Handle};
 use log::debug;
 
-use crate::{
-    coroutine::ManagesieveIo, rfc5804::response::ManagesieveCompletion, send::*, utils::string,
-};
+use crate::{coroutine::ManagesieveIo, send::*, utils::string};
 
 /// The DELETESCRIPT command ([RFC 5804 section 2.10]).
 ///
@@ -96,58 +92,21 @@ impl From<ManagesieveScriptDeleteCommand> for Vec<u8> {
     }
 }
 
-/// Failure causes during the ManageSieve DELETESCRIPT exchange.
-#[derive(Clone, Debug)]
-pub enum ManagesieveScriptDeleteError {
-    /// The server refused the deletion, ACTIVE and NONEXISTENT being
-    /// the codes to expect.
-    Rejected(ManagesieveCompletion),
-    /// The underlying command exchange failed.
-    Send(ManagesieveCommandSendError),
-}
-
-impl fmt::Display for ManagesieveScriptDeleteError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Rejected(completion) => {
-                write!(f, "ManageSieve DELETESCRIPT failed: {completion}")
-            }
-            Self::Send(_) => f.write_str("ManageSieve DELETESCRIPT failed"),
-        }
-    }
-}
-
-impl Error for ManagesieveScriptDeleteError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ManagesieveCommandSendError> for ManagesieveScriptDeleteError {
-    fn from(err: ManagesieveCommandSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
 /// Sends `DELETESCRIPT`, removing the script called `name`, and reads its
 /// OK.
+///
+/// ACTIVE and NONEXISTENT are the codes to expect of a refusal.
 pub async fn managesieve_script_delete<V: ManagesieveIo>(
     io: Io<V>,
     handle: Handle,
     name: &str,
-) -> Result<(), ManagesieveScriptDeleteError> {
+) -> Result<(), ManagesieveCommandError> {
     let cmd = ManagesieveScriptDeleteCommand {
         name: name.to_string(),
     };
 
     debug!("send deletescript");
-    let response = managesieve_send(io, handle, cmd).await?;
-    response
-        .into_result()
-        .map_err(ManagesieveScriptDeleteError::Rejected)?;
+    managesieve_send_ok(io, handle, "DELETESCRIPT", cmd).await?;
 
     debug!("script deleted");
     Ok(())
@@ -181,7 +140,7 @@ mod tests {
         ];
         let err = script(managesieve_script_delete(IO, HANDLE, "baz"), &steps).unwrap_err();
 
-        let ManagesieveScriptDeleteError::Rejected(completion) = err else {
+        let ManagesieveCommandFailure::Rejected(completion) = &err.failure else {
             panic!("expected Rejected, got {err:?}");
         };
 
@@ -194,8 +153,8 @@ mod tests {
         let err = script(managesieve_script_delete(IO, HANDLE, "foo"), &steps).unwrap_err();
 
         assert!(matches!(
-            err,
-            ManagesieveScriptDeleteError::Send(ManagesieveCommandSendError::Eof)
+            err.failure,
+            ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof)
         ));
     }
 }

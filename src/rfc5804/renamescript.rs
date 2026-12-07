@@ -65,8 +65,6 @@
 //! };
 //! ```
 
-use core::{error::Error, fmt};
-
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -75,9 +73,7 @@ use alloc::{
 use io_free::{io::Io, net::Handle};
 use log::debug;
 
-use crate::{
-    coroutine::ManagesieveIo, rfc5804::response::ManagesieveCompletion, send::*, utils::string,
-};
+use crate::{coroutine::ManagesieveIo, send::*, utils::string};
 
 /// The RENAMESCRIPT command ([RFC 5804 section 2.11]).
 ///
@@ -102,61 +98,24 @@ impl From<ManagesieveScriptRenameCommand> for Vec<u8> {
     }
 }
 
-/// Failure causes during the ManageSieve RENAMESCRIPT exchange.
-#[derive(Clone, Debug)]
-pub enum ManagesieveScriptRenameError {
-    /// The server refused the rename, NONEXISTENT and ALREADYEXISTS
-    /// being the codes to expect, and a plain NO meaning the server
-    /// does not know the command.
-    Rejected(ManagesieveCompletion),
-    /// The underlying command exchange failed.
-    Send(ManagesieveCommandSendError),
-}
-
-impl fmt::Display for ManagesieveScriptRenameError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Rejected(completion) => {
-                write!(f, "ManageSieve RENAMESCRIPT failed: {completion}")
-            }
-            Self::Send(_) => f.write_str("ManageSieve RENAMESCRIPT failed"),
-        }
-    }
-}
-
-impl Error for ManagesieveScriptRenameError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ManagesieveCommandSendError> for ManagesieveScriptRenameError {
-    fn from(err: ManagesieveCommandSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
 /// Sends `RENAMESCRIPT`, renaming the script called `name` to
 /// `new_name`, and reads its OK.
+///
+/// NONEXISTENT and ALREADYEXISTS are the codes to expect of a refusal,
+/// and a plain NO means the server does not know the command.
 pub async fn managesieve_script_rename<V: ManagesieveIo>(
     io: Io<V>,
     handle: Handle,
     name: &str,
     new_name: &str,
-) -> Result<(), ManagesieveScriptRenameError> {
+) -> Result<(), ManagesieveCommandError> {
     let cmd = ManagesieveScriptRenameCommand {
         name: name.to_string(),
         new_name: new_name.to_string(),
     };
 
     debug!("send renamescript");
-    let response = managesieve_send(io, handle, cmd).await?;
-    response
-        .into_result()
-        .map_err(ManagesieveScriptRenameError::Rejected)?;
+    managesieve_send_ok(io, handle, "RENAMESCRIPT", cmd).await?;
 
     debug!("script renamed");
     Ok(())
@@ -192,7 +151,7 @@ mod tests {
         ];
         let err = script(managesieve_script_rename(IO, HANDLE, "baz", "bar"), &steps).unwrap_err();
 
-        let ManagesieveScriptRenameError::Rejected(completion) = err else {
+        let ManagesieveCommandFailure::Rejected(completion) = &err.failure else {
             panic!("expected Rejected, got {err:?}");
         };
 
@@ -205,8 +164,8 @@ mod tests {
         let err = script(managesieve_script_rename(IO, HANDLE, "foo", "bar"), &steps).unwrap_err();
 
         assert!(matches!(
-            err,
-            ManagesieveScriptRenameError::Send(ManagesieveCommandSendError::Eof)
+            err.failure,
+            ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof)
         ));
     }
 }

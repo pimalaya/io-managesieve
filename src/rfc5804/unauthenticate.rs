@@ -64,14 +64,12 @@
 //! };
 //! ```
 
-use core::{error::Error, fmt};
-
 use alloc::vec::Vec;
 
 use io_free::{io::Io, net::Handle};
 use log::debug;
 
-use crate::{coroutine::ManagesieveIo, rfc5804::response::ManagesieveCompletion, send::*};
+use crate::{coroutine::ManagesieveIo, send::*};
 
 /// The UNAUTHENTICATE command ([RFC 5804 section 2.14.1]).
 ///
@@ -85,52 +83,18 @@ impl From<ManagesieveUnauthenticateCommand> for Vec<u8> {
     }
 }
 
-/// Failure causes during the ManageSieve UNAUTHENTICATE exchange.
-#[derive(Clone, Debug)]
-pub enum ManagesieveUnauthenticateError {
-    /// The server refused the command, meaning it does not carry the
-    /// extension or the session was not authenticated to begin with.
-    Rejected(ManagesieveCompletion),
-    /// The underlying command exchange failed.
-    Send(ManagesieveCommandSendError),
-}
-
-impl fmt::Display for ManagesieveUnauthenticateError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Rejected(completion) => {
-                write!(f, "ManageSieve UNAUTHENTICATE failed: {completion}")
-            }
-            Self::Send(_) => f.write_str("ManageSieve UNAUTHENTICATE failed"),
-        }
-    }
-}
-
-impl Error for ManagesieveUnauthenticateError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ManagesieveCommandSendError> for ManagesieveUnauthenticateError {
-    fn from(err: ManagesieveCommandSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
 /// Sends `UNAUTHENTICATE` and reads its OK.
+///
+/// A NO means the server does not carry the extension, or the session
+/// was not authenticated to begin with.
 pub async fn managesieve_unauthenticate<V: ManagesieveIo>(
     io: Io<V>,
     handle: Handle,
-) -> Result<(), ManagesieveUnauthenticateError> {
+) -> Result<(), ManagesieveCommandError> {
+    let cmd = ManagesieveUnauthenticateCommand;
+
     debug!("send unauthenticate");
-    let response = managesieve_send(io, handle, ManagesieveUnauthenticateCommand).await?;
-    response
-        .into_result()
-        .map_err(ManagesieveUnauthenticateError::Rejected)?;
+    managesieve_send_ok(io, handle, "UNAUTHENTICATE", cmd).await?;
 
     debug!("session unauthenticated");
     Ok(())
@@ -166,7 +130,7 @@ mod tests {
         ];
         let err = script(managesieve_unauthenticate(IO, HANDLE), &steps).unwrap_err();
 
-        let ManagesieveUnauthenticateError::Rejected(completion) = err else {
+        let ManagesieveCommandFailure::Rejected(completion) = &err.failure else {
             panic!("expected Rejected, got {err:?}");
         };
 
@@ -179,8 +143,8 @@ mod tests {
         let err = script(managesieve_unauthenticate(IO, HANDLE), &steps).unwrap_err();
 
         assert!(matches!(
-            err,
-            ManagesieveUnauthenticateError::Send(ManagesieveCommandSendError::Eof)
+            err.failure,
+            ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof)
         ));
     }
 }

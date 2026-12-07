@@ -66,18 +66,14 @@
 //! }
 //! ```
 
-use core::{error::Error, fmt};
+use core::fmt;
 
 use alloc::{string::String, vec::Vec};
 
 use io_free::{io::Io, net::Handle};
 use log::debug;
 
-use crate::{
-    coroutine::ManagesieveIo,
-    rfc5804::response::{ManagesieveCompletion, ManagesieveDataLine},
-    send::*,
-};
+use crate::{coroutine::ManagesieveIo, rfc5804::response::ManagesieveDataLine, send::*};
 
 /// One stored script, by name and by whether it is the active one.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -120,50 +116,16 @@ impl From<ManagesieveScriptListCommand> for Vec<u8> {
     }
 }
 
-/// Failure causes during the ManageSieve LISTSCRIPTS exchange.
-#[derive(Clone, Debug)]
-pub enum ManagesieveScriptListError {
-    /// The server refused the command.
-    Rejected(ManagesieveCompletion),
-    /// The underlying command exchange failed.
-    Send(ManagesieveCommandSendError),
-}
-
-impl fmt::Display for ManagesieveScriptListError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Rejected(completion) => write!(f, "ManageSieve LISTSCRIPTS failed: {completion}"),
-            Self::Send(_) => f.write_str("ManageSieve LISTSCRIPTS failed"),
-        }
-    }
-}
-
-impl Error for ManagesieveScriptListError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ManagesieveCommandSendError> for ManagesieveScriptListError {
-    fn from(err: ManagesieveCommandSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
 /// Sends `LISTSCRIPTS` and returns the scripts the server stores, the
 /// active one marked.
 pub async fn managesieve_script_list<V: ManagesieveIo>(
     io: Io<V>,
     handle: Handle,
-) -> Result<Vec<ManagesieveScript>, ManagesieveScriptListError> {
+) -> Result<Vec<ManagesieveScript>, ManagesieveCommandError> {
+    let cmd = ManagesieveScriptListCommand;
+
     debug!("send listscripts");
-    let response = managesieve_send(io, handle, ManagesieveScriptListCommand).await?;
-    let response = response
-        .into_result()
-        .map_err(ManagesieveScriptListError::Rejected)?;
+    let response = managesieve_send_ok(io, handle, "LISTSCRIPTS", cmd).await?;
 
     let scripts: Vec<_> = response
         .data
@@ -222,7 +184,7 @@ mod tests {
         ];
         let err = script(managesieve_script_list(IO, HANDLE), &steps).unwrap_err();
 
-        let ManagesieveScriptListError::Rejected(completion) = err else {
+        let ManagesieveCommandFailure::Rejected(completion) = &err.failure else {
             panic!("expected Rejected, got {err:?}");
         };
 
@@ -235,8 +197,8 @@ mod tests {
         let err = script(managesieve_script_list(IO, HANDLE), &steps).unwrap_err();
 
         assert!(matches!(
-            err,
-            ManagesieveScriptListError::Send(ManagesieveCommandSendError::Eof)
+            err.failure,
+            ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof)
         ));
     }
 }

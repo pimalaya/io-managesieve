@@ -153,15 +153,16 @@ use secrecy::{ExposeSecret, SecretBox};
 use crate::{
     coroutine::ManagesieveIo,
     rfc5804::{
-        capability::{
-            ManagesieveCapabilities, ManagesieveCapabilityGetError, managesieve_capability_get,
-        },
+        capability::{ManagesieveCapabilities, managesieve_capability_get},
         response::{
             ManagesieveCompletion, ManagesieveLine, ManagesieveResponseCode,
             ManagesieveResponseParseError, ManagesieveStatus,
         },
     },
-    send::{MAX_RESPONSE, ManagesieveCommandSendError, managesieve_drain, managesieve_line_read},
+    send::{
+        MAX_RESPONSE, ManagesieveCommandError, ManagesieveCommandSendError, managesieve_drain,
+        managesieve_line_read,
+    },
     utils::string,
 };
 
@@ -319,7 +320,7 @@ pub enum ManagesieveAuthenticateError {
     #[cfg(feature = "scram")]
     Scram(SaslScramError),
     /// The follow-up CAPABILITY command failed.
-    Capability(ManagesieveCapabilityGetError),
+    Capability(ManagesieveCommandError),
     /// The response could not be parsed.
     ParseResponse(ManagesieveResponseParseError),
     /// The underlying exchange failed.
@@ -442,8 +443,8 @@ impl From<SaslScramError> for ManagesieveAuthenticateError {
     }
 }
 
-impl From<ManagesieveCapabilityGetError> for ManagesieveAuthenticateError {
-    fn from(err: ManagesieveCapabilityGetError) -> Self {
+impl From<ManagesieveCommandError> for ManagesieveAuthenticateError {
+    fn from(err: ManagesieveCommandError) -> Self {
         Self::Capability(err)
     }
 }

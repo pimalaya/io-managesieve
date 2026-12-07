@@ -61,14 +61,12 @@
 //! };
 //! ```
 
-use core::{error::Error, fmt};
-
 use alloc::vec::Vec;
 
 use io_free::{io::Io, net::Handle};
 use log::debug;
 
-use crate::{coroutine::ManagesieveIo, rfc5804::response::ManagesieveCompletion, send::*};
+use crate::{coroutine::ManagesieveIo, send::*};
 
 /// The LOGOUT command ([RFC 5804 section 2.3]).
 ///
@@ -82,50 +80,16 @@ impl From<ManagesieveLogoutCommand> for Vec<u8> {
     }
 }
 
-/// Failure causes during the ManageSieve LOGOUT exchange.
-#[derive(Clone, Debug)]
-pub enum ManagesieveLogoutError {
-    /// The server answered something other than OK, which the
-    /// specification says it must not.
-    Rejected(ManagesieveCompletion),
-    /// The underlying command exchange failed.
-    Send(ManagesieveCommandSendError),
-}
-
-impl fmt::Display for ManagesieveLogoutError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Rejected(completion) => write!(f, "ManageSieve LOGOUT failed: {completion}"),
-            Self::Send(_) => f.write_str("ManageSieve LOGOUT failed"),
-        }
-    }
-}
-
-impl Error for ManagesieveLogoutError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ManagesieveCommandSendError> for ManagesieveLogoutError {
-    fn from(err: ManagesieveCommandSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
 /// Sends `LOGOUT` and reads its OK.
+///
+/// A server answering anything else does what the specification says it
+/// must not.
 pub async fn managesieve_logout<V: ManagesieveIo>(
     io: Io<V>,
     handle: Handle,
-) -> Result<(), ManagesieveLogoutError> {
+) -> Result<(), ManagesieveCommandError> {
     debug!("send logout");
-    let response = managesieve_send(io, handle, ManagesieveLogoutCommand).await?;
-    response
-        .into_result()
-        .map_err(ManagesieveLogoutError::Rejected)?;
+    managesieve_send_ok(io, handle, "LOGOUT", ManagesieveLogoutCommand).await?;
 
     debug!("session closed");
     Ok(())
@@ -158,7 +122,7 @@ mod tests {
         let steps = [Write(b"LOGOUT\r\n"), Read(b"NO \"what\"\r\n")];
         let err = script(managesieve_logout(IO, HANDLE), &steps).unwrap_err();
 
-        let ManagesieveLogoutError::Rejected(completion) = err else {
+        let ManagesieveCommandFailure::Rejected(completion) = &err.failure else {
             panic!("expected Rejected, got {err:?}");
         };
 
@@ -171,8 +135,8 @@ mod tests {
         let err = script(managesieve_logout(IO, HANDLE), &steps).unwrap_err();
 
         assert!(matches!(
-            err,
-            ManagesieveLogoutError::Send(ManagesieveCommandSendError::Eof)
+            err.failure,
+            ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof)
         ));
     }
 }

@@ -72,18 +72,14 @@
 //! println!("{:?}", capabilities.sasl());
 //! ```
 
-use core::{error::Error, fmt};
+use core::fmt;
 
 use alloc::{string::String, vec::Vec};
 
 use io_free::{io::Io, net::Handle};
 use log::debug;
 
-use crate::{
-    coroutine::ManagesieveIo,
-    rfc5804::response::{ManagesieveCompletion, ManagesieveDataLine},
-    send::*,
-};
+use crate::{coroutine::ManagesieveIo, rfc5804::response::ManagesieveDataLine, send::*};
 
 /// One capability line, a name and the value it may carry.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -268,50 +264,15 @@ impl From<ManagesieveCapabilityGetCommand> for Vec<u8> {
     }
 }
 
-/// Failure causes during the ManageSieve CAPABILITY exchange.
-#[derive(Clone, Debug)]
-pub enum ManagesieveCapabilityGetError {
-    /// The server refused the command.
-    Rejected(ManagesieveCompletion),
-    /// The underlying command exchange failed.
-    Send(ManagesieveCommandSendError),
-}
-
-impl fmt::Display for ManagesieveCapabilityGetError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Rejected(completion) => write!(f, "ManageSieve CAPABILITY failed: {completion}"),
-            Self::Send(_) => f.write_str("ManageSieve CAPABILITY failed"),
-        }
-    }
-}
-
-impl Error for ManagesieveCapabilityGetError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ManagesieveCommandSendError> for ManagesieveCapabilityGetError {
-    fn from(err: ManagesieveCommandSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
 /// Sends `CAPABILITY` and returns the capabilities the server lists.
 pub async fn managesieve_capability_get<V: ManagesieveIo>(
     io: Io<V>,
     handle: Handle,
-) -> Result<ManagesieveCapabilities, ManagesieveCapabilityGetError> {
-    debug!("send capability");
-    let response = managesieve_send(io, handle, ManagesieveCapabilityGetCommand).await?;
+) -> Result<ManagesieveCapabilities, ManagesieveCommandError> {
+    let cmd = ManagesieveCapabilityGetCommand;
 
-    let response = response
-        .into_result()
-        .map_err(ManagesieveCapabilityGetError::Rejected)?;
+    debug!("send capability");
+    let response = managesieve_send_ok(io, handle, "CAPABILITY", cmd).await?;
 
     let capabilities = ManagesieveCapabilities::parse(&response.data);
     debug!("capabilities read");
@@ -433,7 +394,7 @@ mod tests {
         let steps = [Write(b"CAPABILITY\r\n"), Read(b"NO \"not now\"\r\n")];
         let err = script(managesieve_capability_get(IO, HANDLE), &steps).unwrap_err();
 
-        let ManagesieveCapabilityGetError::Rejected(completion) = err else {
+        let ManagesieveCommandFailure::Rejected(completion) = &err.failure else {
             panic!("expected Rejected, got {err:?}");
         };
         assert_eq!(completion.to_string(), "NO not now");
@@ -445,8 +406,8 @@ mod tests {
         let err = script(managesieve_capability_get(IO, HANDLE), &steps).unwrap_err();
 
         assert!(matches!(
-            err,
-            ManagesieveCapabilityGetError::Send(ManagesieveCommandSendError::Eof)
+            err.failure,
+            ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof)
         ));
     }
 }

@@ -65,8 +65,6 @@
 //! println!("{tag:?}");
 //! ```
 
-use core::{error::Error, fmt};
-
 use alloc::{
     string::{String, ToString},
     vec::Vec,
@@ -76,10 +74,7 @@ use io_free::{io::Io, net::Handle};
 use log::debug;
 
 use crate::{
-    coroutine::ManagesieveIo,
-    rfc5804::response::{ManagesieveCompletion, ManagesieveResponseCode},
-    send::*,
-    utils::string,
+    coroutine::ManagesieveIo, rfc5804::response::ManagesieveResponseCode, send::*, utils::string,
 };
 
 /// The NOOP command ([RFC 5804 section 2.13]).
@@ -107,56 +102,21 @@ impl From<ManagesieveNoopCommand> for Vec<u8> {
     }
 }
 
-/// Failure causes during the ManageSieve NOOP exchange.
-#[derive(Clone, Debug)]
-pub enum ManagesieveNoopError {
-    /// The server refused the command, which for a NOOP means it does
-    /// not know it.
-    Rejected(ManagesieveCompletion),
-    /// The underlying command exchange failed.
-    Send(ManagesieveCommandSendError),
-}
-
-impl fmt::Display for ManagesieveNoopError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Rejected(completion) => write!(f, "ManageSieve NOOP failed: {completion}"),
-            Self::Send(_) => f.write_str("ManageSieve NOOP failed"),
-        }
-    }
-}
-
-impl Error for ManagesieveNoopError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Send(err) => Some(err),
-            _ => None,
-        }
-    }
-}
-
-impl From<ManagesieveCommandSendError> for ManagesieveNoopError {
-    fn from(err: ManagesieveCommandSendError) -> Self {
-        Self::Send(err)
-    }
-}
-
 /// Sends `NOOP`, asking the server to echo `tag` back when given, and
 /// returns the tag the server echoed.
+///
+/// A NO means the server does not know the command.
 pub async fn managesieve_noop<V: ManagesieveIo>(
     io: Io<V>,
     handle: Handle,
     tag: Option<&str>,
-) -> Result<Option<String>, ManagesieveNoopError> {
+) -> Result<Option<String>, ManagesieveCommandError> {
     let cmd = ManagesieveNoopCommand {
         tag: tag.map(ToString::to_string),
     };
 
     debug!("send noop");
-    let response = managesieve_send(io, handle, cmd).await?;
-    let response = response
-        .into_result()
-        .map_err(ManagesieveNoopError::Rejected)?;
+    let response = managesieve_send_ok(io, handle, "NOOP", cmd).await?;
 
     let tag = match response.completion.code {
         Some(ManagesieveResponseCode::Tag(tag)) => Some(tag),
@@ -210,7 +170,7 @@ mod tests {
         let steps = [Write(b"NOOP\r\n"), Read(b"NO \"Unknown command\"\r\n")];
         let err = script(managesieve_noop(IO, HANDLE, None), &steps).unwrap_err();
 
-        let ManagesieveNoopError::Rejected(completion) = err else {
+        let ManagesieveCommandFailure::Rejected(completion) = &err.failure else {
             panic!("expected Rejected, got {err:?}");
         };
 
@@ -223,8 +183,8 @@ mod tests {
         let err = script(managesieve_noop(IO, HANDLE, None), &steps).unwrap_err();
 
         assert!(matches!(
-            err,
-            ManagesieveNoopError::Send(ManagesieveCommandSendError::Eof)
+            err.failure,
+            ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof)
         ));
     }
 
