@@ -1,3 +1,5 @@
+//! # Logs
+//!
 //! Offline log test: a capturing logger records every line the client
 //! logs at trace level while it sends a script and a password. It is
 //! alone in its binary so that the global logger sees no other test.
@@ -13,7 +15,9 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use io_managesieve::{
-    client::{ManagesieveClient, ManagesieveClientStd, ManagesieveClientStdConnectOptions},
+    client::{
+        ManagesieveClient, connect::ManagesieveClientConnectOptions, std::ManagesieveClientStd,
+    },
     rfc5804::authenticate::ManagesieveAuthenticateOptions,
 };
 use io_sasl::rfc4616::plain::SaslPlainCreds;
@@ -29,6 +33,8 @@ const PASSWORD: &str = "SECRET-PASSWORD-91c2";
 
 static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
+static LOGGER: Capturing = Capturing;
+
 /// A logger keeping every line it is given.
 struct Capturing;
 
@@ -43,8 +49,6 @@ impl Log for Capturing {
 
     fn flush(&self) {}
 }
-
-static LOGGER: Capturing = Capturing;
 
 #[test]
 fn neither_a_script_nor_a_password_is_logged() {
@@ -76,7 +80,7 @@ fn neither_a_script_nor_a_password_is_logged() {
     });
 
     let url = Url::parse(&format!("sieve://{address}")).unwrap();
-    let opts = ManagesieveClientStdConnectOptions {
+    let opts = ManagesieveClientConnectOptions {
         proxy: Proxy::None,
         ..Default::default()
     };

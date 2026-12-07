@@ -23,9 +23,12 @@
 //! `client`, on by default, adds the coroutines, the session, the command
 //! modules and the client traits, with base64, io-free, io-sasl, log and
 //! secrecy; `scram` and `cram-md5` add their SASL mechanisms to it, and
-//! `url` the session's URL reading. `std`, on by default, adds the
-//! blocking client on pimalaya-stream's network host. The crate picks no
-//! TLS provider: the application enables one on pimalaya-stream.
+//! `url` the session's URL reading. `connect` adds the runtime-free part
+//! of a connect (the options, the checks, the session to pump), with
+//! pimalaya-stream's TLS and proxy types, `rand` and `url`; `std`, on by
+//! default, adds to it the blocking client on pimalaya-stream's network
+//! host. The crate picks no TLS provider: the application enables one on
+//! pimalaya-stream.
 //!
 //! ## The coroutine contract
 //!
@@ -38,7 +41,7 @@
 //! [`Pump`](io_free::pump::Pump), answering each read into its own read
 //! buffer: the bytes a response left unread stay there for the next
 //! coroutine on the stream. Each module ships a runnable example of the
-//! pump loop, and [`client::ManagesieveClientStd`] implements it once
+//! pump loop, and [`client::std::ManagesieveClientStd`] implements it once
 //! over pimalaya-stream.
 //!
 //! Most coroutines run their wire exchange through
@@ -63,7 +66,8 @@
 //! defines the vocabulary and the bounds the coroutines ask, [`send`]
 //! the command exchange, [`session`] the session-opening coroutines,
 //! the private utils module the ACAP-style lexer and quoting the
-//! protocol borrows, and [`client`] the client traits and the optional
+//! protocol borrows, and [`client`] the client traits, their error, the
+//! runtime-free connect preparation (connect feature) and the optional
 //! std-blocking client (std feature), exposing one method per command
 //! plus an end-to-end connect covering transport, STARTTLS and SASL.
 //!

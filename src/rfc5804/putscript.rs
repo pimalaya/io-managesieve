@@ -1,3 +1,5 @@
+//! # PUTSCRIPT
+//!
 //! The PUTSCRIPT command, uploading one script ([RFC 5804 section
 //! 2.6]).
 //!
@@ -129,71 +131,4 @@ pub async fn managesieve_script_put<V: ManagesieveIo>(
 
     debug!("script stored");
     Ok(response.completion.warnings().map(str::to_string))
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::string::ToString;
-
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Managesieve,
-            script::{HANDLE, Step::*, script},
-        },
-        rfc5804::putscript::*,
-    };
-
-    const IO: Io<Managesieve> = Io::new();
-
-    #[test]
-    fn success_returns_no_warning() {
-        let steps = [
-            Write(b"PUTSCRIPT \"main\" {22+}\r\nrequire [\"fileinto\"];\n\r\n"),
-            Read(b"OK\r\n"),
-        ];
-        let put = managesieve_script_put(IO, HANDLE, "main", b"require [\"fileinto\"];\n");
-
-        assert_eq!(script(put, &steps).unwrap(), None);
-    }
-
-    #[test]
-    fn success_with_warnings_returns_their_text() {
-        let steps = [
-            Write(b"PUTSCRIPT \"main\" {16+}\r\nredirect \"a@b\";\n\r\n"),
-            Read(b"OK (WARNINGS) \"line 8: redirect limit is 2\"\r\n"),
-        ];
-        let put = managesieve_script_put(IO, HANDLE, "main", b"redirect \"a@b\";\n");
-        let warnings = script(put, &steps).unwrap();
-
-        assert_eq!(warnings.unwrap(), "line 8: redirect limit is 2");
-    }
-
-    #[test]
-    fn a_syntax_error_returns_rejected_error() {
-        let steps = [
-            Write(b"PUTSCRIPT \"foo\" {20+}\r\nInvalidSieveCommand\n\r\n"),
-            Read(b"NO \"line 2: Syntax error\"\r\n"),
-        ];
-        let put = managesieve_script_put(IO, HANDLE, "foo", b"InvalidSieveCommand\n");
-        let err = script(put, &steps).unwrap_err();
-
-        let ManagesieveCommandFailure::Rejected(completion) = &err.failure else {
-            panic!("expected Rejected, got {err:?}");
-        };
-
-        assert_eq!(completion.to_string(), "NO line 2: Syntax error");
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let steps = [Write(b"PUTSCRIPT \"main\" {0+}\r\n\r\n"), Read(b"")];
-        let err = script(managesieve_script_put(IO, HANDLE, "main", b""), &steps).unwrap_err();
-
-        assert!(matches!(
-            err.failure,
-            ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof)
-        ));
-    }
 }

@@ -1,3 +1,5 @@
+//! # Wire helpers
+//!
 //! Wire-level helpers shared by the command serialisers and the
 //! response parser.
 //!
@@ -21,6 +23,10 @@ use alloc::vec::Vec;
 use alloc::{format, string::String};
 
 use crate::rfc5804::response::{MAX_LITERAL, ManagesieveResponseParseError};
+
+/// The octets a quoted string may hold between its double quotes.
+#[cfg(any(feature = "client", test))]
+const QUOTED_MAX: usize = 1024;
 
 /// One lexed item of a response line.
 ///
@@ -332,10 +338,6 @@ pub(crate) fn escape_byte_string(bytes: &[u8]) -> String {
 fn is_quoted_special(byte: u8) -> bool {
     byte == b'"' || byte == b'\\'
 }
-
-/// The octets a quoted string may hold between its double quotes.
-#[cfg(any(feature = "client", test))]
-const QUOTED_MAX: usize = 1024;
 
 #[cfg(test)]
 mod tests {

@@ -1,3 +1,5 @@
+//! # Greeting
+//!
 //! The server greeting: the capability set a ManageSieve server sends
 //! the moment a connection opens, and again once TLS is in place.
 //!
@@ -152,82 +154,4 @@ pub async fn managesieve_greeting_get<V: ManagesieveIo>(
     debug!("greeting read");
 
     Ok(capabilities)
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::string::ToString;
-
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Managesieve,
-            script::{HANDLE, Step::*, run, script},
-        },
-        rfc5804::greeting::*,
-    };
-
-    const IO: Io<Managesieve> = Io::new();
-
-    #[test]
-    fn success_returns_the_capabilities() {
-        let reply = b"\"IMPLEMENTATION\" \"Example1\"\r\n\"STARTTLS\"\r\nOK\r\n";
-        let capabilities = script(managesieve_greeting_get(IO, HANDLE), &[Read(reply)]).unwrap();
-
-        assert_eq!(capabilities.implementation().unwrap(), "Example1");
-        assert!(capabilities.starttls());
-    }
-
-    #[test]
-    fn rejected_returns_rejected_error() {
-        let reply = b"BYE \"Too many connections\"\r\n";
-        let err = script(managesieve_greeting_get(IO, HANDLE), &[Read(reply)]).unwrap_err();
-
-        let ManagesieveGreetingGetError::Rejected(completion) = err else {
-            panic!("expected Rejected, got {err:?}");
-        };
-
-        assert_eq!(completion.to_string(), "BYE Too many connections");
-    }
-
-    /// The injected command rides in the same segment as the greeting,
-    /// so the server would replay it once TLS is up: it stays unread.
-    #[test]
-    fn trailing_bytes_return_injection_error() {
-        let run = run(
-            managesieve_greeting_get(IO, HANDLE),
-            &[Read(b"OK\r\nNOOP\r\n")],
-        );
-
-        assert!(matches!(
-            run.output,
-            Err(ManagesieveGreetingGetError::Injection)
-        ));
-        assert_eq!(run.unread, b"NOOP\r\n");
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let err = script(managesieve_greeting_get(IO, HANDLE), &[Read(b"")]).unwrap_err();
-
-        assert!(matches!(
-            err,
-            ManagesieveGreetingGetError::Send(ManagesieveCommandSendError::Eof)
-        ));
-    }
-
-    /// A server sending capability lines for ever never completes its
-    /// greeting: the reader stops at the bound rather than reading on.
-    #[test]
-    fn an_endless_greeting_returns_a_too_large_error() {
-        let line = b"\"SIEVE\" \"fileinto vacation\"\r\n";
-        let steps = [ReadForever(line)];
-        let err = script(managesieve_greeting_get(IO, HANDLE), &steps).unwrap_err();
-
-        assert!(matches!(
-            err,
-            ManagesieveGreetingGetError::Send(ManagesieveCommandSendError::ResponseTooLarge)
-        ));
-    }
 }

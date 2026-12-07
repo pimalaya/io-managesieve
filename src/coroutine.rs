@@ -1,3 +1,5 @@
+//! # ManageSieve coroutines
+//!
 //! The ManageSieve side of the coroutine core: the vocabulary the
 //! coroutines run over, and the capabilities they ask of any other.
 //!
@@ -18,9 +20,6 @@
 //! client does) and over a vocabulary of its own keeps the session on
 //! [`Managesieve`], inside a layer forwarding every request into its own
 //! vocabulary.
-
-#[cfg(test)]
-pub(crate) mod script;
 
 use io_free::{
     net::{NetConnect, NetRead, NetTlsUpgrade, NetWrite},

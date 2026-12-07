@@ -1,3 +1,5 @@
+//! # Command exchange
+//!
 //! The command exchange every coroutine of this crate runs on: read one
 //! response, or write one command then read its response.
 //!
@@ -126,6 +128,16 @@ pub struct ManagesieveCommandError {
     pub failure: ManagesieveCommandFailure,
 }
 
+impl ManagesieveCommandError {
+    /// The NO or BYE completion the server refused the command with.
+    pub fn rejection(&self) -> Option<&ManagesieveCompletion> {
+        match &self.failure {
+            ManagesieveCommandFailure::Rejected(completion) => Some(completion),
+            ManagesieveCommandFailure::Send(_) => None,
+        }
+    }
+}
+
 impl fmt::Display for ManagesieveCommandError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let command = self.command;
@@ -144,16 +156,6 @@ impl Error for ManagesieveCommandError {
         match &self.failure {
             ManagesieveCommandFailure::Rejected(_) => None,
             ManagesieveCommandFailure::Send(err) => Some(err),
-        }
-    }
-}
-
-impl ManagesieveCommandError {
-    /// The NO or BYE completion the server refused the command with.
-    pub fn rejection(&self) -> Option<&ManagesieveCompletion> {
-        match &self.failure {
-            ManagesieveCommandFailure::Rejected(completion) => Some(completion),
-            ManagesieveCommandFailure::Send(_) => None,
         }
     }
 }
@@ -354,216 +356,4 @@ pub(crate) async fn managesieve_drain<V: ManagesieveIo>(io: Io<V>, handle: Handl
 /// Before a TLS upgrade, any is an injection.
 pub(crate) async fn managesieve_unread<V: ManagesieveIo>(io: Io<V>, handle: Handle) -> usize {
     io.peek(handle, |view| view.data().len()).await
-}
-
-#[cfg(test)]
-mod tests {
-    use core::pin::pin;
-
-    use alloc::{vec, vec::Vec};
-
-    use io_free::{
-        buffer::ReadBuffer,
-        io::Io,
-        net::{NetError, NetYield},
-        pump::{Pump, PumpState},
-    };
-
-    use crate::{
-        coroutine::{
-            Managesieve, ManagesieveYield,
-            script::{HANDLE, Step::*, run, script},
-        },
-        rfc5804::response::{ManagesieveResponseParseError, ManagesieveStatus},
-        send::*,
-    };
-
-    const IO: Io<Managesieve> = Io::new();
-
-    struct Ping;
-
-    impl From<Ping> for Vec<u8> {
-        fn from(_: Ping) -> Vec<u8> {
-            b"NOOP\r\n".to_vec()
-        }
-    }
-
-    #[test]
-    fn writes_the_command_then_reads_its_response() {
-        let steps = [Write(b"NOOP\r\n"), Read(b"OK \"NOOP completed\"\r\n")];
-        let run = run(managesieve_send(IO, HANDLE, Ping), &steps);
-
-        assert_eq!(run.output.unwrap().completion.status, ManagesieveStatus::Ok);
-        assert!(run.unread.is_empty());
-    }
-
-    #[test]
-    fn reads_a_response_arriving_in_pieces_and_keeps_what_follows() {
-        let steps = [
-            Read(b"\"IMPLEMENTATION\" \"Ex"),
-            Read(b"ample1\"\r\nOK\r\nNOOP\r\n"),
-        ];
-        let run = run(managesieve_response_read(IO, HANDLE), &steps);
-
-        assert_eq!(run.output.unwrap().data.len(), 1);
-        assert_eq!(run.unread, b"NOOP\r\n");
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let err = script(managesieve_response_read(IO, HANDLE), &[Read(b"")]).unwrap_err();
-        assert!(matches!(err, ManagesieveCommandSendError::Eof));
-    }
-
-    /// A response reaching the bound unended fails at once, without
-    /// asking a read a host whose buffer holds that many bytes would
-    /// refuse.
-    #[test]
-    fn a_response_that_never_ends_returns_a_too_large_error() {
-        let flood = vec![b'x'; MAX_RESPONSE];
-        let err = script(managesieve_response_read(IO, HANDLE), &[Read(&flood)]).unwrap_err();
-
-        assert!(matches!(err, ManagesieveCommandSendError::ResponseTooLarge));
-    }
-
-    #[test]
-    fn data_lines_that_never_end_return_a_too_large_error() {
-        let mut line = b"{1048576}\r\n".to_vec();
-        line.resize(line.len() + 1024 * 1024, b'x');
-        line.extend_from_slice(b"\r\n");
-
-        let mut steps = vec![Read(&line); 8];
-        steps.push(Read(&line[..MAX_RESPONSE - 8 * line.len()]));
-        let err = script(managesieve_response_read(IO, HANDLE), &steps).unwrap_err();
-
-        assert!(matches!(err, ManagesieveCommandSendError::ResponseTooLarge));
-    }
-
-    #[test]
-    fn a_malformed_response_returns_a_parse_error() {
-        let err = script(managesieve_response_read(IO, HANDLE), &[Read(b"MAYBE\r\n")]).unwrap_err();
-
-        assert!(matches!(
-            err,
-            ManagesieveCommandSendError::ParseResponse(
-                ManagesieveResponseParseError::UnknownStatus(_)
-            )
-        ));
-    }
-
-    /// Two responses in one read: the second answers the next command.
-    #[test]
-    fn bytes_past_the_response_are_left_for_the_next_exchange() {
-        let steps = [
-            Write(b"NOOP\r\n"),
-            Read(b"OK \"first\"\r\n\"OWNER\" \"alice\"\r\nOK"),
-        ];
-        let run = run(managesieve_send(IO, HANDLE, Ping), &steps);
-
-        assert_eq!(run.output.unwrap().completion.text.unwrap(), "first");
-        assert_eq!(run.unread, b"\"OWNER\" \"alice\"\r\nOK");
-    }
-
-    /// A completion read before its command was written cannot be its
-    /// answer: the command reads the one sent after it.
-    #[test]
-    fn a_stale_completion_ends_no_command() {
-        let steps = [
-            Write(b"NOOP\r\n"),
-            Read(b"OK \"done\"\r\n\"stale\"\r\nNO \"early\"\r\n"),
-            Write(b"NOOP\r\n"),
-            Read(b"OK \"real\"\r\n"),
-        ];
-        let sends = async {
-            managesieve_send(IO, HANDLE, Ping).await.unwrap();
-            managesieve_send(IO, HANDLE, Ping).await
-        };
-        let response = script(sends, &steps).unwrap();
-
-        assert!(response.data.is_empty());
-        assert_eq!(response.completion.text.unwrap(), "real");
-    }
-
-    /// A BYE read before a command closed the session: the command takes
-    /// it as its completion without being written, so no write failing on
-    /// the closed stream hides it.
-    #[test]
-    fn a_bye_read_before_the_command_ends_it() {
-        let steps = [Write(b"NOOP\r\n"), Read(b"OK\r\nBYE \"shutting down\"\r\n")];
-        let sends = async {
-            managesieve_send(IO, HANDLE, Ping).await.unwrap();
-            managesieve_send(IO, HANDLE, Ping).await
-        };
-        let response = script(sends, &steps).unwrap();
-
-        assert_eq!(response.completion.status, ManagesieveStatus::Bye);
-    }
-
-    /// The bound holds whatever the reads: a completion ending past it
-    /// fails as one still incomplete at the bound does.
-    #[test]
-    fn the_response_bound_does_not_depend_on_the_split() {
-        let mut line = b"{1048576}\r\n".to_vec();
-        line.resize(line.len() + 1024 * 1024, b'x');
-        line.extend_from_slice(b"\r\n");
-
-        let mut wire = Vec::new();
-
-        for _ in 0..8 {
-            wire.extend_from_slice(&line);
-        }
-
-        wire.extend_from_slice(b"OK {1048500}\r\n");
-        wire.resize(wire.len() + 1048500, b'y');
-        wire.extend_from_slice(b"\r\n");
-        assert!(wire.len() > MAX_RESPONSE);
-
-        let whole = drive(&[&wire]);
-        let split = drive(&[&wire[..MAX_RESPONSE], &wire[MAX_RESPONSE..]]);
-
-        assert!(
-            matches!(whole, Err(ManagesieveCommandSendError::ResponseTooLarge)),
-            "one read: {whole:?}"
-        );
-        assert!(
-            matches!(split, Err(ManagesieveCommandSendError::ResponseTooLarge)),
-            "two reads: {split:?}"
-        );
-    }
-
-    #[test]
-    fn a_failed_read_returns_the_host_error() {
-        let steps = [Write(b"NOOP\r\n"), Fail(NetError::Interrupted)];
-        let err = script(managesieve_send(IO, HANDLE, Ping), &steps).unwrap_err();
-
-        assert!(matches!(
-            err,
-            ManagesieveCommandSendError::Net(NetError::Interrupted)
-        ));
-    }
-
-    /// Reads one response answering each read with the next of `reads`
-    /// whole, in a buffer holding them all.
-    fn drive(reads: &[&[u8]]) -> Result<(), ManagesieveCommandSendError> {
-        let coroutine = pin!(managesieve_response_read(IO, HANDLE));
-        let mut buffer = ReadBuffer::new(32 * 1024 * 1024, 64 * 1024 * 1024);
-        let mut pump = Pump::<Managesieve, _, _>::new(coroutine, &mut buffer);
-        let mut reads = reads.iter();
-
-        loop {
-            match pump.resume() {
-                PumpState::Yielded {
-                    request: ManagesieveYield::Net(NetYield::Read((handle, _))),
-                    mut answer,
-                } => {
-                    let bytes = reads.next().copied().unwrap_or_default();
-                    let spare = answer.spare(handle).unwrap();
-                    spare[..bytes.len()].copy_from_slice(bytes);
-                    answer.filled(handle, bytes.len());
-                }
-                PumpState::Yielded { .. } => panic!("a reader only reads"),
-                PumpState::Complete(output) => break output.map(|_| ()),
-            }
-        }
-    }
 }

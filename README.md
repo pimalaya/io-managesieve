@@ -32,6 +32,7 @@ This library is composed of 2 feature-gated layers:
 - **Client traits**: `ManagesieveClient` and `ManagesieveClientAsync` carry every command over one `run` method an application implements on its own host (requires `client` feature).
 - **Response codes read, not guessed**: a missing script, a taken name, a quota and a compilation warning each arrive as themselves rather than as text to grep.
 - **Literals handled both ways**: a script, a name or an error message travels whole, newlines and quotes included, in either direction.
+- **Runtime-free connect**: the options, their checks and the session to pump, prepared once so a runtime of yours only builds its host and pumps (requires `connect` feature).
 - Standard, blocking client opening the whole session from a URL, with a 60 s read deadline by default (requires `std` feature, enabled by default). The crate picks no TLS provider: the application enables one on [pimalaya-stream](https://github.com/pimalaya/stream) (`rustls-ring`, `rustls-aws` or `native-tls`).
 
 > [!TIP]

@@ -1,3 +1,5 @@
+//! # Raw passthrough
+//!
 //! A passthrough for commands this crate does not model.
 //!
 //! What goes out is what the caller wrote, and what comes back is the
@@ -76,25 +78,6 @@ use log::debug;
 
 use crate::{coroutine::ManagesieveIo, rfc5804::response::ManagesieveResponse, send::*};
 
-/// An arbitrary command line, CRLF added when it is missing.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ManagesieveRawCommand {
-    /// The command bytes, without their terminating CRLF.
-    pub command: Vec<u8>,
-}
-
-impl From<ManagesieveRawCommand> for Vec<u8> {
-    fn from(cmd: ManagesieveRawCommand) -> Vec<u8> {
-        let mut bytes = cmd.command;
-
-        if !bytes.ends_with(b"\r\n") {
-            bytes.extend_from_slice(b"\r\n");
-        }
-
-        bytes
-    }
-}
-
 /// Failure causes during a raw ManageSieve exchange.
 #[derive(Clone, Debug)]
 pub enum ManagesieveRawError {
@@ -128,6 +111,25 @@ impl From<ManagesieveCommandSendError> for ManagesieveRawError {
     }
 }
 
+/// An arbitrary command line, CRLF added when it is missing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManagesieveRawCommand {
+    /// The command bytes, without their terminating CRLF.
+    pub command: Vec<u8>,
+}
+
+impl From<ManagesieveRawCommand> for Vec<u8> {
+    fn from(cmd: ManagesieveRawCommand) -> Vec<u8> {
+        let mut bytes = cmd.command;
+
+        if !bytes.ends_with(b"\r\n") {
+            bytes.extend_from_slice(b"\r\n");
+        }
+
+        bytes
+    }
+}
+
 /// Sends `command`, adding the CRLF when it is missing, and returns the
 /// response verbatim, a NO or a BYE included.
 pub async fn managesieve_raw<V: ManagesieveIo>(
@@ -144,57 +146,4 @@ pub async fn managesieve_raw<V: ManagesieveIo>(
 
     debug!("raw response read");
     Ok(response)
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::string::ToString;
-
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Managesieve,
-            script::{HANDLE, Step::*, script},
-        },
-        rfc5804::{raw::*, response::ManagesieveStatus},
-    };
-
-    const IO: Io<Managesieve> = Io::new();
-
-    #[test]
-    fn adds_the_crlf_the_caller_left_out() {
-        let steps = [Write(b"LISTSCRIPTS\r\n"), Read(b"OK\r\n")];
-        script(managesieve_raw(IO, HANDLE, b"LISTSCRIPTS"), &steps).unwrap();
-    }
-
-    #[test]
-    fn keeps_the_crlf_the_caller_wrote() {
-        let steps = [Write(b"CAPABILITY\r\n"), Read(b"OK\r\n")];
-        script(managesieve_raw(IO, HANDLE, b"CAPABILITY\r\n"), &steps).unwrap();
-    }
-
-    #[test]
-    fn a_rejection_reaches_the_caller_as_a_response() {
-        let steps = [
-            Write(b"DELETESCRIPT \"baz\"\r\n"),
-            Read(b"NO (ACTIVE) \"nope\"\r\n"),
-        ];
-        let raw = managesieve_raw(IO, HANDLE, b"DELETESCRIPT \"baz\"");
-        let response = script(raw, &steps).unwrap();
-
-        assert_eq!(response.completion.status, ManagesieveStatus::No);
-        assert_eq!(response.completion.to_string(), "NO (ACTIVE) nope");
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let steps = [Write(b"CAPABILITY\r\n"), Read(b"")];
-        let err = script(managesieve_raw(IO, HANDLE, b"CAPABILITY"), &steps).unwrap_err();
-
-        assert!(matches!(
-            err,
-            ManagesieveRawError::Send(ManagesieveCommandSendError::Eof)
-        ));
-    }
 }

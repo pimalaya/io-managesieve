@@ -1,3 +1,5 @@
+//! # DELETESCRIPT
+//!
 //! The DELETESCRIPT command, removing one stored script ([RFC 5804
 //! section 2.10]).
 //!
@@ -110,51 +112,4 @@ pub async fn managesieve_script_delete<V: ManagesieveIo>(
 
     debug!("script deleted");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Managesieve,
-            script::{HANDLE, Step::*, script},
-        },
-        rfc5804::{deletescript::*, response::ManagesieveResponseCode},
-    };
-
-    const IO: Io<Managesieve> = Io::new();
-
-    #[test]
-    fn success_returns_ok() {
-        let steps = [Write(b"DELETESCRIPT \"foo\"\r\n"), Read(b"OK\r\n")];
-        script(managesieve_script_delete(IO, HANDLE, "foo"), &steps).unwrap();
-    }
-
-    #[test]
-    fn deleting_the_active_script_returns_rejected_error() {
-        let steps = [
-            Write(b"DELETESCRIPT \"baz\"\r\n"),
-            Read(b"NO (ACTIVE) \"You may not delete an active script\"\r\n"),
-        ];
-        let err = script(managesieve_script_delete(IO, HANDLE, "baz"), &steps).unwrap_err();
-
-        let ManagesieveCommandFailure::Rejected(completion) = &err.failure else {
-            panic!("expected Rejected, got {err:?}");
-        };
-
-        assert_eq!(completion.code, Some(ManagesieveResponseCode::Active));
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let steps = [Write(b"DELETESCRIPT \"foo\"\r\n"), Read(b"")];
-        let err = script(managesieve_script_delete(IO, HANDLE, "foo"), &steps).unwrap_err();
-
-        assert!(matches!(
-            err.failure,
-            ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof)
-        ));
-    }
 }

@@ -1,3 +1,5 @@
+//! # AUTHENTICATE
+//!
 //! The AUTHENTICATE command, the one exchange in the protocol with a
 //! shape of its own ([RFC 5804 section 2.1]).
 //!
@@ -165,100 +167,6 @@ use crate::{
     },
     utils::string,
 };
-
-/// The AUTHENTICATE command ([RFC 5804 section 2.1]).
-///
-/// [RFC 5804 section 2.1]: https://www.rfc-editor.org/rfc/rfc5804#section-2.1
-#[derive(Clone, Debug)]
-pub struct ManagesieveAuthenticateCommand {
-    /// The mechanism to run, named as IANA registered it.
-    pub mechanism: SaslMechanism,
-    /// The mechanism's initial response, raw rather than base64.
-    ///
-    /// Inlining it saves the round trip of the empty challenge, and is
-    /// only valid for a mechanism that speaks first.
-    pub initial_response: Option<SecretBox<[u8]>>,
-}
-
-impl From<ManagesieveAuthenticateCommand> for Vec<u8> {
-    fn from(cmd: ManagesieveAuthenticateCommand) -> Vec<u8> {
-        let mut bytes = b"AUTHENTICATE ".to_vec();
-
-        bytes.extend(string(cmd.mechanism.as_str().as_bytes()));
-
-        if let Some(response) = cmd.initial_response {
-            let response = base64.encode(response.expose_secret());
-
-            bytes.push(b' ');
-            bytes.extend(string(response.as_bytes()));
-        }
-
-        bytes.extend_from_slice(b"\r\n");
-        bytes
-    }
-}
-
-/// Options for [`managesieve_authenticate`].
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct ManagesieveAuthenticateOptions {
-    /// Inline the mechanism's initial response with the command,
-    /// saving the round trip of the empty challenge.
-    ///
-    /// Unlike IMAP, which needs the RFC 4959 capability for this, the
-    /// ManageSieve grammar carries an initial response unconditionally,
-    /// so a caller can turn it on against any server. A mechanism that
-    /// speaks second ignores it.
-    pub initial_response: bool,
-    /// Read the capabilities again once authentication succeeds.
-    ///
-    /// A server may change them: OWNER only appears authenticated, and
-    /// LANGUAGE and MAXREDIRECTS may be per-user. Off by default, since
-    /// it costs a round trip a caller may not need.
-    pub ensure_capabilities: bool,
-    /// The bounds on the iteration count a SCRAM server may announce.
-    #[cfg(feature = "scram")]
-    pub scram: SaslScramOptions,
-}
-
-impl ManagesieveAuthenticateOptions {
-    /// Builds the mechanism `sasl` describes.
-    ///
-    /// The Kerberos relays are refused as unsupported, and so is
-    /// whatever io-sasl gains under a feature this crate does not enable
-    /// but another crate in the build does.
-    fn mechanism(&self, sasl: Sasl) -> Result<Mechanism, ManagesieveAuthenticateError> {
-        let mechanism = match sasl {
-            Sasl::Anonymous(creds) => Mechanism::Anonymous(SaslAnonymous::new(creds)),
-            #[cfg(feature = "cram-md5")]
-            Sasl::CramMd5(creds) => Mechanism::CramMd5(SaslCramMd5::new(creds)),
-            Sasl::External(creds) => Mechanism::External(SaslExternal::new(creds)),
-            Sasl::Login(creds) => Mechanism::Login(SaslLogin::new(creds)),
-            Sasl::Plain(creds) => Mechanism::Plain(SaslPlain::new(creds)),
-            Sasl::Oauthbearer(creds) => Mechanism::Oauthbearer(SaslOauthbearer::new(creds)),
-            Sasl::Xoauth2(creds) => Mechanism::Xoauth2(SaslXoauth2::new(creds)),
-            #[cfg(feature = "scram")]
-            Sasl::ScramSha1(creds) => {
-                Mechanism::ScramSha1(SaslScramSha1::new(creds, self.scram.clone()))
-            }
-            #[cfg(feature = "scram")]
-            Sasl::ScramSha256(creds) => {
-                Mechanism::ScramSha256(SaslScramSha256::new(creds, self.scram.clone()))
-            }
-            #[cfg(feature = "scram")]
-            Sasl::ScramSha512(creds) => {
-                Mechanism::ScramSha512(SaslScramSha512::new(creds, self.scram.clone()))
-            }
-            sasl => {
-                let mechanism = sasl.mechanism();
-                return Err(ManagesieveAuthenticateError::UnsupportedMechanism(
-                    mechanism,
-                ));
-            }
-        };
-
-        Ok(mechanism)
-    }
-}
 
 /// Failure causes during the ManageSieve AUTHENTICATE exchange.
 #[derive(Debug)]
@@ -458,6 +366,100 @@ impl From<ManagesieveResponseParseError> for ManagesieveAuthenticateError {
 impl From<ManagesieveCommandSendError> for ManagesieveAuthenticateError {
     fn from(err: ManagesieveCommandSendError) -> Self {
         Self::Send(err)
+    }
+}
+
+/// The AUTHENTICATE command ([RFC 5804 section 2.1]).
+///
+/// [RFC 5804 section 2.1]: https://www.rfc-editor.org/rfc/rfc5804#section-2.1
+#[derive(Clone, Debug)]
+pub struct ManagesieveAuthenticateCommand {
+    /// The mechanism to run, named as IANA registered it.
+    pub mechanism: SaslMechanism,
+    /// The mechanism's initial response, raw rather than base64.
+    ///
+    /// Inlining it saves the round trip of the empty challenge, and is
+    /// only valid for a mechanism that speaks first.
+    pub initial_response: Option<SecretBox<[u8]>>,
+}
+
+impl From<ManagesieveAuthenticateCommand> for Vec<u8> {
+    fn from(cmd: ManagesieveAuthenticateCommand) -> Vec<u8> {
+        let mut bytes = b"AUTHENTICATE ".to_vec();
+
+        bytes.extend(string(cmd.mechanism.as_str().as_bytes()));
+
+        if let Some(response) = cmd.initial_response {
+            let response = base64.encode(response.expose_secret());
+
+            bytes.push(b' ');
+            bytes.extend(string(response.as_bytes()));
+        }
+
+        bytes.extend_from_slice(b"\r\n");
+        bytes
+    }
+}
+
+/// Options for [`managesieve_authenticate`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ManagesieveAuthenticateOptions {
+    /// Inline the mechanism's initial response with the command,
+    /// saving the round trip of the empty challenge.
+    ///
+    /// Unlike IMAP, which needs the RFC 4959 capability for this, the
+    /// ManageSieve grammar carries an initial response unconditionally,
+    /// so a caller can turn it on against any server. A mechanism that
+    /// speaks second ignores it.
+    pub initial_response: bool,
+    /// Read the capabilities again once authentication succeeds.
+    ///
+    /// A server may change them: OWNER only appears authenticated, and
+    /// LANGUAGE and MAXREDIRECTS may be per-user. Off by default, since
+    /// it costs a round trip a caller may not need.
+    pub ensure_capabilities: bool,
+    /// The bounds on the iteration count a SCRAM server may announce.
+    #[cfg(feature = "scram")]
+    pub scram: SaslScramOptions,
+}
+
+impl ManagesieveAuthenticateOptions {
+    /// Builds the mechanism `sasl` describes.
+    ///
+    /// The Kerberos relays are refused as unsupported, and so is
+    /// whatever io-sasl gains under a feature this crate does not enable
+    /// but another crate in the build does.
+    fn mechanism(&self, sasl: Sasl) -> Result<Mechanism, ManagesieveAuthenticateError> {
+        let mechanism = match sasl {
+            Sasl::Anonymous(creds) => Mechanism::Anonymous(SaslAnonymous::new(creds)),
+            #[cfg(feature = "cram-md5")]
+            Sasl::CramMd5(creds) => Mechanism::CramMd5(SaslCramMd5::new(creds)),
+            Sasl::External(creds) => Mechanism::External(SaslExternal::new(creds)),
+            Sasl::Login(creds) => Mechanism::Login(SaslLogin::new(creds)),
+            Sasl::Plain(creds) => Mechanism::Plain(SaslPlain::new(creds)),
+            Sasl::Oauthbearer(creds) => Mechanism::Oauthbearer(SaslOauthbearer::new(creds)),
+            Sasl::Xoauth2(creds) => Mechanism::Xoauth2(SaslXoauth2::new(creds)),
+            #[cfg(feature = "scram")]
+            Sasl::ScramSha1(creds) => {
+                Mechanism::ScramSha1(SaslScramSha1::new(creds, self.scram.clone()))
+            }
+            #[cfg(feature = "scram")]
+            Sasl::ScramSha256(creds) => {
+                Mechanism::ScramSha256(SaslScramSha256::new(creds, self.scram.clone()))
+            }
+            #[cfg(feature = "scram")]
+            Sasl::ScramSha512(creds) => {
+                Mechanism::ScramSha512(SaslScramSha512::new(creds, self.scram.clone()))
+            }
+            sasl => {
+                let mechanism = sasl.mechanism();
+                return Err(ManagesieveAuthenticateError::UnsupportedMechanism(
+                    mechanism,
+                ));
+            }
+        };
+
+        Ok(mechanism)
     }
 }
 
@@ -745,447 +747,5 @@ fn step<E>(state: SaslCoroutineState<SaslYield, Result<(), E>>) -> Result<Option
         SaslCoroutineState::Yielded(SaslYield::WantsWrite(payload)) => Ok(Some(payload)),
         SaslCoroutineState::Yielded(SaslYield::WantsRead) => Ok(None),
         SaslCoroutineState::Complete(result) => result.map(|()| None),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use core::{error::Error, future::Future};
-
-    use alloc::{
-        format,
-        string::{String, ToString},
-        vec::Vec,
-    };
-
-    use io_free::io::Io;
-    use io_sasl::{
-        login::SaslLoginCreds, rfc4616::plain::SaslPlainCreds, rfc4752::gssapi::SaslGssapiCreds,
-    };
-    use secrecy::SecretString;
-
-    use crate::{
-        coroutine::{
-            Managesieve,
-            script::{HANDLE, Step::*, run, script},
-        },
-        rfc5804::authenticate::*,
-        send::managesieve_response_read,
-    };
-
-    const IO: Io<Managesieve> = Io::new();
-
-    const AUTH_PLAIN: &[u8] = b"AUTHENTICATE \"PLAIN\" \"AGFsaWNlAHNlY3JldA==\"\r\n";
-
-    const PLAIN_RESPONSE: &[u8] = b"\"AGFsaWNlAHNlY3JldA==\"\r\n";
-
-    #[test]
-    fn initial_response_success_returns_ok() {
-        let steps = [Write(AUTH_PLAIN), Read(b"OK\r\n")];
-        script(auth(plain(), inline()), &steps).unwrap();
-    }
-
-    #[test]
-    fn plain_without_initial_response_answers_the_empty_challenge() {
-        let steps = [
-            Write(b"AUTHENTICATE \"PLAIN\"\r\n"),
-            Read(b"\"\"\r\n"),
-            Write(PLAIN_RESPONSE),
-            Read(b"OK\r\n"),
-        ];
-        script(auth(plain(), Default::default()), &steps).unwrap();
-    }
-
-    /// The empty challenge and a completion arrive in one read: the
-    /// completion was sent before the client response it would answer, so
-    /// it answers nothing and is skipped, and the exchange reads the one
-    /// sent after the response.
-    #[test]
-    fn a_read_carrying_more_than_one_line_is_drained_before_asking_for_another() {
-        let steps = [
-            Write(b"AUTHENTICATE \"PLAIN\"\r\n"),
-            Read(b"\"\"\r\nOK \"early\"\r\n"),
-            Write(PLAIN_RESPONSE),
-            Read(b"NO \"real\"\r\n"),
-        ];
-        let err = script(auth(plain(), Default::default()), &steps).unwrap_err();
-
-        assert!(
-            matches!(&err, ManagesieveAuthenticateError::Rejected(completion) if completion.text.as_deref() == Some("real")),
-            "{err:?}"
-        );
-    }
-
-    /// An OK buffered behind the username challenge was sent before the
-    /// username: it cannot end the exchange, which goes on to the
-    /// password.
-    #[test]
-    fn a_completion_buffered_with_a_challenge_answers_no_client_response() {
-        let steps = [
-            Write(b"AUTHENTICATE \"LOGIN\"\r\n"),
-            Read(b"\"VXNlcm5hbWU6\"\r\nOK\r\n"),
-            Write(b"\"YWxpY2U=\"\r\n"),
-            Read(b"\"UGFzc3dvcmQ6\"\r\n"),
-            Write(b"\"c2VjcmV0\"\r\n"),
-            Read(b"OK\r\n"),
-        ];
-        script(auth(login(), Default::default()), &steps).unwrap();
-    }
-
-    /// A BYE read before a client response closed the session: the
-    /// exchange ends on it without writing the response.
-    #[test]
-    fn a_bye_read_before_a_client_response_ends_the_exchange() {
-        let steps = [
-            Write(b"AUTHENTICATE \"PLAIN\"\r\n"),
-            Read(b"\"\"\r\nBYE \"shutting down\"\r\n"),
-        ];
-        let err = script(auth(plain(), Default::default()), &steps).unwrap_err();
-
-        assert!(
-            matches!(&err, ManagesieveAuthenticateError::Rejected(completion) if completion.status == ManagesieveStatus::Bye),
-            "{err:?}"
-        );
-    }
-
-    /// A BYE read before the command closed the session: the exchange
-    /// ends on it without writing the command.
-    #[test]
-    fn a_bye_read_before_the_command_ends_the_exchange() {
-        let steps = [Read(b"OK\r\nBYE \"shutting down\"\r\n")];
-        let exchange = async {
-            managesieve_response_read(IO, HANDLE).await.unwrap();
-            auth(plain(), inline()).await
-        };
-        let err = script(exchange, &steps).unwrap_err();
-
-        assert!(
-            matches!(&err, ManagesieveAuthenticateError::Rejected(completion) if completion.status == ManagesieveStatus::Bye),
-            "{err:?}"
-        );
-    }
-
-    /// CRAM-MD5 speaks second: an OK before its challenge ends an
-    /// exchange in which the client proved nothing.
-    #[cfg(feature = "cram-md5")]
-    #[test]
-    fn cram_md5_refuses_an_ok_before_its_challenge() {
-        let creds = io_sasl::rfc2195::cram_md5::SaslCramMd5Creds {
-            username: String::from("alice"),
-            secret: SecretString::from("secret"),
-        };
-        let steps = [Write(b"AUTHENTICATE \"CRAM-MD5\"\r\n"), Read(b"OK\r\n")];
-        let err = script(auth(creds, inline()), &steps).unwrap_err();
-
-        assert!(
-            matches!(err, ManagesieveAuthenticateError::UnexpectedOk),
-            "{err:?}"
-        );
-    }
-
-    #[test]
-    fn an_ok_before_the_credentials_returns_unexpected_ok_error() {
-        let steps = [Write(b"AUTHENTICATE \"PLAIN\"\r\n"), Read(b"OK\r\n")];
-        let err = script(auth(plain(), Default::default()), &steps).unwrap_err();
-
-        assert!(matches!(err, ManagesieveAuthenticateError::UnexpectedOk));
-    }
-
-    #[test]
-    fn rejected_returns_rejected_error() {
-        let steps = [
-            Write(AUTH_PLAIN),
-            Read(b"NO (ENCRYPT-NEEDED) \"Use TLS\"\r\n"),
-        ];
-        let err = script(auth(plain(), inline()), &steps).unwrap_err();
-
-        let ManagesieveAuthenticateError::Rejected(completion) = err else {
-            panic!("expected Rejected, got {err:?}");
-        };
-
-        assert_eq!(
-            completion.code,
-            Some(ManagesieveResponseCode::EncryptNeeded)
-        );
-    }
-
-    /// PLAIN has nothing left to answer once its credentials went inline,
-    /// so the refusal is the mechanism's; the exchange is cancelled with
-    /// the `"*"` string RFC 5804 section 2.1 gives clients, which leaves
-    /// the session usable.
-    #[test]
-    fn an_extra_challenge_cancels_the_exchange_and_reports_the_mechanism() {
-        let steps = [
-            Write(AUTH_PLAIN),
-            Read(b"\"\"\r\n"),
-            Write(b"\"*\"\r\n"),
-            Read(b"NO \"Authentication aborted\"\r\n"),
-        ];
-        let err = script(auth(plain(), inline()), &steps).unwrap_err();
-
-        assert!(matches!(
-            err,
-            ManagesieveAuthenticateError::Plain(SaslPlainError::UnexpectedChallenge)
-        ));
-    }
-
-    /// A failed cancellation names the failure it followed and returns
-    /// why it failed as its source, printing neither twice.
-    #[test]
-    fn an_unanswered_cancellation_says_each_level_once() {
-        let steps = [
-            Write(AUTH_PLAIN),
-            Read(b"\"\"\r\n"),
-            Write(b"\"*\"\r\n"),
-            Read(b""),
-        ];
-        let err = script(auth(plain(), inline()), &steps).unwrap_err();
-
-        let mut chain = Vec::new();
-        let mut level: Option<&dyn Error> = Some(&err);
-
-        while let Some(err) = level {
-            chain.push(err.to_string());
-            level = err.source();
-        }
-
-        assert_eq!(
-            chain,
-            [
-                "ManageSieve AUTHENTICATE failed, and the cancellation failed",
-                "Reached unexpected EOF on ManageSieve stream",
-            ]
-        );
-    }
-
-    /// A connection dying under the cancellation still reports the
-    /// failure that caused it, and says the stream is out of step.
-    #[test]
-    fn an_unanswered_cancellation_returns_the_mechanism_error() {
-        let steps = [
-            Write(AUTH_PLAIN),
-            Read(b"\"\"\r\n"),
-            Write(b"\"*\"\r\n"),
-            Read(b""),
-        ];
-        let err = script(auth(plain(), inline()), &steps).unwrap_err();
-
-        let ManagesieveAuthenticateError::CancelFailed { failure, cause } = err else {
-            panic!("expected CancelFailed, got {err:?}");
-        };
-
-        assert!(matches!(
-            *failure,
-            ManagesieveAuthenticateError::Plain(SaslPlainError::UnexpectedChallenge)
-        ));
-        assert!(matches!(cause, ManagesieveCommandSendError::Eof));
-    }
-
-    /// A completion read before the `"*"` is written cannot be its reply:
-    /// the cancellation reads the one sent after it.
-    #[test]
-    fn a_line_read_before_the_cancellation_is_not_its_reply() {
-        let steps = [
-            Write(AUTH_PLAIN),
-            Read(b"\"\"\r\nNO \"early\"\r\n"),
-            Write(b"\"*\"\r\n"),
-            Read(b"NO \"aborted\"\r\n"),
-        ];
-        let run = run(auth(plain(), inline()), &steps);
-
-        assert!(matches!(
-            run.output,
-            Err(ManagesieveAuthenticateError::Plain(
-                SaslPlainError::UnexpectedChallenge
-            ))
-        ));
-        assert!(run.unread.is_empty());
-    }
-
-    #[test]
-    fn ensure_capabilities_reads_them_back() {
-        let opts = ManagesieveAuthenticateOptions {
-            initial_response: true,
-            ensure_capabilities: true,
-            #[cfg(feature = "scram")]
-            scram: Default::default(),
-        };
-        let steps = [
-            Write(AUTH_PLAIN),
-            Read(b"OK\r\n"),
-            Write(b"CAPABILITY\r\n"),
-            Read(b"\"OWNER\" \"alice@example.org\"\r\nOK\r\n"),
-        ];
-        let capabilities = script(auth(plain(), opts), &steps).unwrap();
-
-        assert_eq!(capabilities.owner().unwrap(), "alice@example.org");
-    }
-
-    /// LOGIN speaks second here, so the second challenge is fed to the
-    /// mechanism and has to decode first.
-    #[test]
-    fn a_malformed_challenge_returns_invalid_base64_error() {
-        let steps = [
-            Write(b"AUTHENTICATE \"LOGIN\"\r\n"),
-            Read(b"\"VXNlcm5hbWU6\"\r\n"),
-            Write(b"\"YWxpY2U=\"\r\n"),
-            Read(b"\"not base64!!\"\r\n"),
-            Write(b"\"*\"\r\n"),
-            Read(b"NO \"aborted\"\r\n"),
-        ];
-        let err = script(auth(login(), Default::default()), &steps).unwrap_err();
-
-        assert!(matches!(err, ManagesieveAuthenticateError::InvalidBase64));
-    }
-
-    /// A final SASL response that is not base64 fails an exchange the
-    /// server accepted: nothing is left to cancel, and the error says so.
-    #[test]
-    fn a_final_answer_not_decoded_says_the_server_accepted() {
-        let steps = [Write(AUTH_PLAIN), Read(b"OK (SASL \"not base64!!\")\r\n")];
-        let err = script(auth(plain(), inline()), &steps).unwrap_err();
-
-        assert_eq!(
-            err.to_string(),
-            "ManageSieve AUTHENTICATE failed: invalid base64 in server challenge, \
-             after the server accepted the exchange"
-        );
-        assert!(err.source().is_none(), "{err:?}");
-    }
-
-    /// The exchange of RFC 7677 section 3, its OK carrying a signature
-    /// that does not verify: the mechanism's failure is told apart from
-    /// one cancelled, each level said once.
-    #[cfg(feature = "scram")]
-    #[test]
-    fn a_wrong_server_signature_says_the_server_accepted() {
-        use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
-
-        let creds = SaslScramCreds {
-            username: String::from("user"),
-            password: SecretString::from("pencil"),
-            nonce: b"rOprNGfwEbeRWgbNEkqO".to_vec(),
-            channel_binding: SaslGs2ChannelBinding::Unsupported,
-        };
-
-        let client_first = format!(
-            "AUTHENTICATE \"SCRAM-SHA-256\" \"{}\"\r\n",
-            base64.encode("n,,n=user,r=rOprNGfwEbeRWgbNEkqO")
-        );
-        let server_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,\
-                            s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4096";
-        let server_first = format!("\"{}\"\r\n", base64.encode(server_first));
-        let client_final = "c=biws,r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,\
-                            p=dHzbZapWIk4jUhN+Ute9ytag9zjfMHgsqmmiz7AndVQ=";
-        let client_final = format!("\"{}\"\r\n", base64.encode(client_final));
-        let signature = format!("v={}", base64.encode([0; 32]));
-        let ok = format!("OK (SASL \"{}\")\r\n", base64.encode(signature));
-
-        let steps = [
-            Write(client_first.as_bytes()),
-            Read(server_first.as_bytes()),
-            Write(client_final.as_bytes()),
-            Read(ok.as_bytes()),
-        ];
-        let err = script(auth(Sasl::ScramSha256(creds), inline()), &steps).unwrap_err();
-
-        let mut chain = Vec::new();
-        let mut level: Option<&dyn Error> = Some(&err);
-
-        while let Some(err) = level {
-            chain.push(err.to_string());
-            level = err.source();
-        }
-
-        assert_eq!(
-            chain,
-            [
-                "ManageSieve AUTHENTICATE failed, after the server accepted the exchange",
-                "SASL SCRAM failed: server signature mismatch",
-            ]
-        );
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let steps = [Write(b"AUTHENTICATE \"PLAIN\"\r\n"), Read(b"")];
-        let err = script(auth(plain(), Default::default()), &steps).unwrap_err();
-
-        assert!(matches!(
-            err,
-            ManagesieveAuthenticateError::Send(ManagesieveCommandSendError::Eof)
-        ));
-    }
-
-    #[test]
-    fn the_command_keeps_its_initial_response_out_of_debug() {
-        let cmd = ManagesieveAuthenticateCommand {
-            mechanism: SaslMechanism::Plain,
-            initial_response: Some(b"\0alice\0secret".to_vec().into()),
-        };
-
-        let debug = format!("{cmd:?}");
-        let secret = format!("{:?}", b"secret");
-
-        assert!(!debug.contains(secret.trim_matches(['[', ']'])), "{debug}");
-    }
-
-    #[test]
-    fn an_unsupported_mechanism_fails_before_writing() {
-        let creds = SaslGssapiCreds {
-            token: b"token".to_vec(),
-        };
-        let err = script(auth(creds, Default::default()), &[]).unwrap_err();
-
-        assert!(matches!(
-            err,
-            ManagesieveAuthenticateError::UnsupportedMechanism(SaslMechanism::Gssapi)
-        ));
-    }
-
-    /// A line read before the command was written answers no challenge:
-    /// the exchange reads the server's answer to its own command.
-    #[test]
-    fn a_line_read_before_the_command_answers_no_challenge() {
-        let steps = [
-            Read(b"OK\r\n\"stale\"\r\n"),
-            Write(AUTH_PLAIN),
-            Read(b"OK\r\n"),
-        ];
-        let exchange = async {
-            managesieve_response_read(IO, HANDLE).await.unwrap();
-            auth(plain(), inline()).await
-        };
-
-        script(exchange, &steps).unwrap();
-    }
-
-    fn auth(
-        sasl: impl Into<Sasl>,
-        opts: ManagesieveAuthenticateOptions,
-    ) -> impl Future<Output = Result<ManagesieveCapabilities, ManagesieveAuthenticateError>> {
-        managesieve_authenticate(IO, HANDLE, sasl, opts)
-    }
-
-    fn inline() -> ManagesieveAuthenticateOptions {
-        ManagesieveAuthenticateOptions {
-            initial_response: true,
-            ..Default::default()
-        }
-    }
-
-    fn plain() -> SaslPlainCreds {
-        SaslPlainCreds {
-            authzid: None,
-            authcid: String::from("alice"),
-            passwd: SecretString::from("secret"),
-        }
-    }
-
-    fn login() -> SaslLoginCreds {
-        SaslLoginCreds {
-            username: String::from("alice"),
-            password: SecretString::from("secret"),
-        }
     }
 }

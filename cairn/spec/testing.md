@@ -7,13 +7,16 @@ status: current
 # Testing
 
 ### Requirement: Unit tests per coroutine
-Each command module SHALL carry unit tests running the coroutine on the scripted host of src/coroutine/script.rs: a success, a rejection, an EOF, and whatever that command gets wrong on its own. They SHALL pin the exact bytes the command puts on the wire.
+Each command coroutine SHALL be tested on the scripted host of tests/scripted/mod.rs, in tests/commands.rs (one module per command, the command exchange of `send` too), tests/mechanisms.rs (AUTHENTICATE) and tests/session.rs (the session opening): a success, a rejection, an EOF, and whatever that command gets wrong on its own. They SHALL pin the exact bytes the command puts on the wire.
+
+### Requirement: Test layout
+src/ SHALL hold only the unit tests of private items (the lexer of src/utils.rs, the std client on a host it did not open in src/client/std.rs); every test going through the public API SHALL live in tests/, grouped into a few topical files, each one binary. No item SHALL be made public for a test.
 
 ### Requirement: Wire-level tests
-The lexer and the response parser SHALL carry their own tests, every command resting on them and the cases that matter there never showing up in a command test: a literal resuming a logical line, a response code holding one, a name that cannot be quoted, a malformed marker, a hostile size.
+The lexer and the response parser (tests/response.rs) SHALL carry their own tests, every command resting on them and the cases that matter there never showing up in a command test: a literal resuming a logical line, a response code holding one, a name that cannot be quoted, a malformed marker, a hostile size.
 
 ### Requirement: Whole exchanges
-tests/exchange.rs SHALL drive the public client against a scripted server over a real socket, asserting the exact bytes each command sends, so the framing, the serialisers, the parser and the pump have to agree. tests/mechanisms.rs SHALL sweep every mechanism the build enables and assert each goes out under the name it is registered with, a dozen near-identical arms being where two of them land on the same place.
+tests/client.rs SHALL drive the client traits on the scripted host and the std client against a local socket: the read deadlines, which failures lose the connection, the error chain of a failed command. tests/exchange.rs SHALL drive the public client against a scripted server over a real socket, asserting the exact bytes each command sends, so the framing, the serialisers, the parser and the pump have to agree. tests/mechanisms.rs SHALL sweep every mechanism the build enables and assert each goes out under the name it is registered with, a dozen near-identical arms being where two of them land on the same place.
 
 ### Requirement: Reading cost
 tests/drip.rs SHALL feed the readers a response a byte at a time under a counting allocator and assert that the bytes they allocate follow the size of the response rather than the number of reads. The assertion SHALL NOT rest on a clock.
@@ -32,4 +35,4 @@ A `parse` target SHALL assert that arbitrary input always yields a response, an 
 A `read` target SHALL deliver the same bytes in arbitrary splits, followed by EOF, through a pump to `managesieve_response_read` and to the authentication exchange. It SHALL assert split invariance, `managesieve_response_read` standing after each read where `ManagesieveResponse::parse` stands on the bytes fed so far, down to the bytes left unread, and a cost bound, the bytes a resume of a reader allocates staying within a constant per byte fed whatever the number of reads. Neither reader SHALL ask for a read after EOF.
 
 ### Requirement: The scripted host
-The scripted host of src/coroutine/script.rs SHALL take the shape io-imap's and io-smtp's take: the steps `Write`, `Read`, `ReadForever`, `Connect`, `ConnectWith`, `TlsUpgrade` and `Fail`; `script` returning the output of a coroutine, `run` returning it with the bytes left unread, and `Scripted`, running coroutines one after the other over one read buffer, which a test implements the client traits on. A canned read larger than the free space of the buffer SHALL be handed over in as many reads as it takes.
+The scripted host of tests/scripted/mod.rs SHALL take the shape io-imap's and io-smtp's take: the steps `Write`, `Read`, `ReadForever`, `Connect`, `ConnectWith`, `TlsUpgrade` and `Fail`; `script` returning the output of a coroutine, `run` returning it with the bytes left unread, and `Scripted`, running coroutines one after the other over one read buffer, on which it implements `ManagesieveClient` itself. A canned read larger than the free space of the buffer SHALL be handed over in as many reads as it takes.

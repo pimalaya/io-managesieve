@@ -1,3 +1,5 @@
+//! # NOOP
+//!
 //! The NOOP command, a round trip that does nothing else ([RFC 5804
 //! section 2.13]).
 //!
@@ -125,91 +127,4 @@ pub async fn managesieve_noop<V: ManagesieveIo>(
 
     debug!("noop accepted");
     Ok(tag)
-}
-
-#[cfg(test)]
-mod tests {
-    use core::error::Error;
-
-    use alloc::{string::ToString, vec::Vec};
-
-    use io_free::{io::Io, net::NetError};
-
-    use crate::{
-        coroutine::{
-            Managesieve,
-            script::{HANDLE, Step::*, script},
-        },
-        rfc5804::noop::*,
-    };
-
-    const IO: Io<Managesieve> = Io::new();
-
-    #[test]
-    fn success_returns_no_tag() {
-        let steps = [Write(b"NOOP\r\n"), Read(b"OK \"NOOP completed\"\r\n")];
-        let tag = script(managesieve_noop(IO, HANDLE, None), &steps).unwrap();
-
-        assert_eq!(tag, None);
-    }
-
-    #[test]
-    fn a_tagged_noop_returns_the_tag_the_server_echoed() {
-        let steps = [
-            Write(b"NOOP \"STARTTLS-SYNC-42\"\r\n"),
-            Read(b"OK (TAG {16}\r\nSTARTTLS-SYNC-42) \"Done\"\r\n"),
-        ];
-        let noop = managesieve_noop(IO, HANDLE, Some("STARTTLS-SYNC-42"));
-        let tag = script(noop, &steps).unwrap();
-
-        assert_eq!(tag.unwrap(), "STARTTLS-SYNC-42");
-    }
-
-    #[test]
-    fn rejected_returns_rejected_error() {
-        let steps = [Write(b"NOOP\r\n"), Read(b"NO \"Unknown command\"\r\n")];
-        let err = script(managesieve_noop(IO, HANDLE, None), &steps).unwrap_err();
-
-        let ManagesieveCommandFailure::Rejected(completion) = &err.failure else {
-            panic!("expected Rejected, got {err:?}");
-        };
-
-        assert_eq!(completion.to_string(), "NO Unknown command");
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let steps = [Write(b"NOOP\r\n"), Read(b"")];
-        let err = script(managesieve_noop(IO, HANDLE, None), &steps).unwrap_err();
-
-        assert!(matches!(
-            err.failure,
-            ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof)
-        ));
-    }
-
-    /// Each message of the chain says its own level, the wrapped error
-    /// being reached through `source` only.
-    #[test]
-    fn a_failed_read_says_each_level_once() {
-        let steps = [Write(b"NOOP\r\n"), Fail(NetError::TimedOut)];
-        let err = script(managesieve_noop(IO, HANDLE, None), &steps).unwrap_err();
-
-        let mut chain = Vec::new();
-        let mut level: Option<&dyn Error> = Some(&err);
-
-        while let Some(err) = level {
-            chain.push(err.to_string());
-            level = err.source();
-        }
-
-        assert_eq!(
-            chain,
-            [
-                "ManageSieve NOOP failed",
-                "ManageSieve command failed",
-                "Network request timed out",
-            ]
-        );
-    }
 }

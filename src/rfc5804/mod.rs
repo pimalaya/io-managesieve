@@ -1,4 +1,6 @@
-//! RFC 5804: a protocol for remotely managing Sieve scripts.
+//! # RFC 5804
+//!
+//! A protocol for remotely managing Sieve scripts.
 //!
 //! One module per command, each pairing a command type serialisable to
 //! wire bytes with the I/O-free coroutine running its exchange, next to

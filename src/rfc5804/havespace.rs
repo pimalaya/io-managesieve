@@ -1,3 +1,5 @@
+//! # HAVESPACE
+//!
 //! The HAVESPACE command, asking whether a script would fit ([RFC 5804
 //! section 2.5]).
 //!
@@ -121,60 +123,4 @@ pub async fn managesieve_have_space<V: ManagesieveIo>(
 
     debug!("space available");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Managesieve,
-            script::{HANDLE, Step::*, script},
-        },
-        rfc5804::{
-            havespace::*,
-            response::{ManagesieveQuota, ManagesieveResponseCode},
-        },
-    };
-
-    const IO: Io<Managesieve> = Io::new();
-
-    #[test]
-    fn success_returns_ok() {
-        let steps = [Write(b"HAVESPACE \"foobar\" 435\r\n"), Read(b"OK\r\n")];
-        script(managesieve_have_space(IO, HANDLE, "foobar", 435), &steps).unwrap();
-    }
-
-    #[test]
-    fn a_quota_returns_rejected_error_naming_the_limit() {
-        let steps = [
-            Write(b"HAVESPACE \"myscript\" 999999\r\n"),
-            Read(b"NO (QUOTA/MAXSIZE) \"Quota exceeded\"\r\n"),
-        ];
-        let space = managesieve_have_space(IO, HANDLE, "myscript", 999999);
-        let err = script(space, &steps).unwrap_err();
-
-        let ManagesieveCommandFailure::Rejected(completion) = &err.failure else {
-            panic!("expected Rejected, got {err:?}");
-        };
-
-        assert_eq!(
-            completion.code,
-            Some(ManagesieveResponseCode::Quota(Some(
-                ManagesieveQuota::MaxSize
-            )))
-        );
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let steps = [Write(b"HAVESPACE \"foobar\" 1\r\n"), Read(b"")];
-        let err = script(managesieve_have_space(IO, HANDLE, "foobar", 1), &steps).unwrap_err();
-
-        assert!(matches!(
-            err.failure,
-            ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof)
-        ));
-    }
 }

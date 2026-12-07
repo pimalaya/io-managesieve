@@ -1,3 +1,5 @@
+//! # Session on tokio
+//!
 //! Opens a session on an async runtime, to show that the protocol
 //! knowledge lives in the coroutine rather than in the std client.
 //!

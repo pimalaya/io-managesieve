@@ -1,13 +1,17 @@
-//! A scripted host for tests: each request the coroutine asks must be
-//! the next step of the script, writes checked byte for byte, reads
-//! answered with canned bytes.
+//! # Scripted host
+//!
+//! A host for tests: each request the coroutine asks must be the next step
+//! of the script, writes checked byte for byte, reads answered with canned
+//! bytes.
 //!
 //! A canned read larger than the free space of the buffer is handed over
 //! in as many reads as it takes, the rest answering the next reads.
 
+#![allow(dead_code)]
+
 use core::{future::Future, pin::pin};
 
-use alloc::{collections::VecDeque, format, string::String, vec::Vec};
+use std::collections::VecDeque;
 
 use io_free::{
     buffer::{HostBuffers, ReadBuffer},
@@ -17,15 +21,16 @@ use io_free::{
     },
     pump::{Pump, PumpState},
 };
-
-use crate::coroutine::{Managesieve, ManagesieveOutput, ManagesieveYield};
-
+use io_managesieve::{
+    client::{ManagesieveClient, error::ManagesieveClientError},
+    coroutine::{Managesieve, ManagesieveOutput, ManagesieveYield},
+};
 /// The handle every scripted connection gets.
-pub(crate) const HANDLE: Handle = Handle(0);
+pub const HANDLE: Handle = Handle(0);
 
 /// One request the coroutine must ask, and how the host answers it.
 #[derive(Clone, Debug)]
-pub(crate) enum Step<'a> {
+pub enum Step<'a> {
     /// The coroutine writes exactly these bytes in one request.
     Write(&'a [u8]),
     /// The coroutine reads; the host hands these bytes, none meaning
@@ -50,7 +55,7 @@ pub(crate) enum Step<'a> {
 
 /// What a scripted run gave.
 #[derive(Debug)]
-pub(crate) struct Run<T> {
+pub struct Run<T> {
     /// The output of the coroutine.
     pub output: T,
     /// The bytes read and left unread.
@@ -58,13 +63,13 @@ pub(crate) struct Run<T> {
 }
 
 /// Runs `coroutine` against `steps`, then checks every step was asked.
-pub(crate) fn script<F: Future>(coroutine: F, steps: &[Step<'_>]) -> F::Output {
+pub fn script<F: Future>(coroutine: F, steps: &[Step<'_>]) -> F::Output {
     run(coroutine, steps).output
 }
 
 /// Runs `coroutine` against `steps`, then checks every step was asked,
 /// telling the bytes left unread.
-pub(crate) fn run<F: Future>(coroutine: F, steps: &[Step<'_>]) -> Run<F::Output> {
+pub fn run<F: Future>(coroutine: F, steps: &[Step<'_>]) -> Run<F::Output> {
     let mut scripted = Scripted::new(steps);
     let output = scripted.pump(coroutine);
     let unread = scripted.finish();
@@ -74,7 +79,7 @@ pub(crate) fn run<F: Future>(coroutine: F, steps: &[Step<'_>]) -> Run<F::Output>
 
 /// A scripted stream running coroutines one after the other, its read
 /// buffer living as long as it does, as a client's does.
-pub(crate) struct Scripted<'a> {
+pub struct Scripted<'a> {
     buffer: ReadBuffer,
     steps: VecDeque<Step<'a>>,
     carry: Option<&'a [u8]>,
@@ -83,7 +88,7 @@ pub(crate) struct Scripted<'a> {
 
 impl<'a> Scripted<'a> {
     /// A stream answering `steps` in order.
-    pub(crate) fn new(steps: &[Step<'a>]) -> Self {
+    pub fn new(steps: &[Step<'a>]) -> Self {
         Self {
             buffer: ReadBuffer::new(256 * 1024, 64 * 1024 * 1024),
             steps: steps.iter().cloned().collect(),
@@ -93,7 +98,7 @@ impl<'a> Scripted<'a> {
     }
 
     /// Runs `coroutine` to completion against the next steps.
-    pub(crate) fn pump<F: Future>(&mut self, coroutine: F) -> F::Output {
+    pub fn pump<F: Future>(&mut self, coroutine: F) -> F::Output {
         let Self {
             buffer,
             steps,
@@ -176,7 +181,7 @@ impl<'a> Scripted<'a> {
     ///
     /// A script ending on [`Step::ReadForever`] is asked whole by
     /// definition.
-    pub(crate) fn finish(mut self) -> Vec<u8> {
+    pub fn finish(mut self) -> Vec<u8> {
         if self.forever.is_none() {
             let carried = self.carry.map_or(0, <[u8]>::len);
             assert_eq!(0, carried, "canned bytes never read");
@@ -185,6 +190,16 @@ impl<'a> Scripted<'a> {
         }
 
         self.buffer.view(HANDLE).data().to_vec()
+    }
+}
+
+impl ManagesieveClient for Scripted<'_> {
+    fn run<F, T, E>(&mut self, coroutine: F) -> Result<T, ManagesieveClientError>
+    where
+        F: Future<Output = Result<T, E>>,
+        ManagesieveClientError: From<E>,
+    {
+        Ok(self.pump(coroutine)?)
     }
 }
 

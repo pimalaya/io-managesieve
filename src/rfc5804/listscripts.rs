@@ -1,3 +1,5 @@
+//! # LISTSCRIPTS
+//!
 //! The LISTSCRIPTS command, naming the scripts a user has stored ([RFC
 //! 5804 section 2.7]).
 //!
@@ -135,70 +137,4 @@ pub async fn managesieve_script_list<V: ManagesieveIo>(
 
     debug!("listed {} scripts", scripts.len());
     Ok(scripts)
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::string::ToString;
-
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Managesieve,
-            script::{HANDLE, Step::*, script},
-        },
-        rfc5804::listscripts::*,
-    };
-
-    const IO: Io<Managesieve> = Io::new();
-
-    #[test]
-    fn success_returns_the_scripts_and_marks_the_active_one() {
-        let steps = [
-            Write(b"LISTSCRIPTS\r\n"),
-            Read(b"\"summer_script\"\r\n{13}\r\nclever\"script\r\n\"main\" active\r\nOK\r\n"),
-        ];
-        let scripts = script(managesieve_script_list(IO, HANDLE), &steps).unwrap();
-
-        assert_eq!(scripts.len(), 3);
-        assert_eq!(scripts[0].to_string(), "summer_script");
-        assert_eq!(scripts[1].name, "clever\"script");
-        assert!(!scripts[1].active);
-        assert_eq!(scripts[2].to_string(), "main (active)");
-    }
-
-    #[test]
-    fn no_script_returns_an_empty_list() {
-        let steps = [Write(b"LISTSCRIPTS\r\n"), Read(b"OK\r\n")];
-        let scripts = script(managesieve_script_list(IO, HANDLE), &steps).unwrap();
-
-        assert!(scripts.is_empty());
-    }
-
-    #[test]
-    fn rejected_returns_rejected_error() {
-        let steps = [
-            Write(b"LISTSCRIPTS\r\n"),
-            Read(b"NO \"Authenticate first\"\r\n"),
-        ];
-        let err = script(managesieve_script_list(IO, HANDLE), &steps).unwrap_err();
-
-        let ManagesieveCommandFailure::Rejected(completion) = &err.failure else {
-            panic!("expected Rejected, got {err:?}");
-        };
-
-        assert_eq!(completion.to_string(), "NO Authenticate first");
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let steps = [Write(b"LISTSCRIPTS\r\n"), Read(b"")];
-        let err = script(managesieve_script_list(IO, HANDLE), &steps).unwrap_err();
-
-        assert!(matches!(
-            err.failure,
-            ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof)
-        ));
-    }
 }

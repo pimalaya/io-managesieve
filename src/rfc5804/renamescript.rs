@@ -1,3 +1,5 @@
+//! # RENAMESCRIPT
+//!
 //! The RENAMESCRIPT command, giving a stored script another name ([RFC
 //! 5804 section 2.11]).
 //!
@@ -119,53 +121,4 @@ pub async fn managesieve_script_rename<V: ManagesieveIo>(
 
     debug!("script renamed");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::string::ToString;
-
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Managesieve,
-            script::{HANDLE, Step::*, script},
-        },
-        rfc5804::renamescript::*,
-    };
-
-    const IO: Io<Managesieve> = Io::new();
-
-    #[test]
-    fn success_returns_ok() {
-        let steps = [Write(b"RENAMESCRIPT \"foo\" \"bar\"\r\n"), Read(b"OK\r\n")];
-        script(managesieve_script_rename(IO, HANDLE, "foo", "bar"), &steps).unwrap();
-    }
-
-    #[test]
-    fn a_taken_name_returns_rejected_error() {
-        let steps = [
-            Write(b"RENAMESCRIPT \"baz\" \"bar\"\r\n"),
-            Read(b"NO \"bar already exists\"\r\n"),
-        ];
-        let err = script(managesieve_script_rename(IO, HANDLE, "baz", "bar"), &steps).unwrap_err();
-
-        let ManagesieveCommandFailure::Rejected(completion) = &err.failure else {
-            panic!("expected Rejected, got {err:?}");
-        };
-
-        assert_eq!(completion.to_string(), "NO bar already exists");
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let steps = [Write(b"RENAMESCRIPT \"foo\" \"bar\"\r\n"), Read(b"")];
-        let err = script(managesieve_script_rename(IO, HANDLE, "foo", "bar"), &steps).unwrap_err();
-
-        assert!(matches!(
-            err.failure,
-            ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof)
-        ));
-    }
 }

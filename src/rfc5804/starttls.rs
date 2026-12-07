@@ -1,3 +1,5 @@
+//! # STARTTLS
+//!
 //! The STARTTLS command, upgrading a cleartext connection ([RFC 5804
 //! section 2.2]).
 //!
@@ -78,18 +80,6 @@ use log::debug;
 
 use crate::{coroutine::ManagesieveIo, rfc5804::response::ManagesieveCompletion, send::*};
 
-/// The STARTTLS command ([RFC 5804 section 2.2]).
-///
-/// [RFC 5804 section 2.2]: https://www.rfc-editor.org/rfc/rfc5804#section-2.2
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct ManagesieveStartTlsCommand;
-
-impl From<ManagesieveStartTlsCommand> for Vec<u8> {
-    fn from(_: ManagesieveStartTlsCommand) -> Vec<u8> {
-        b"STARTTLS\r\n".to_vec()
-    }
-}
-
 /// Failure causes during the ManageSieve STARTTLS exchange.
 #[derive(Clone, Debug)]
 pub enum ManagesieveStartTlsError {
@@ -133,6 +123,18 @@ impl From<ManagesieveCommandSendError> for ManagesieveStartTlsError {
     }
 }
 
+/// The STARTTLS command ([RFC 5804 section 2.2]).
+///
+/// [RFC 5804 section 2.2]: https://www.rfc-editor.org/rfc/rfc5804#section-2.2
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ManagesieveStartTlsCommand;
+
+impl From<ManagesieveStartTlsCommand> for Vec<u8> {
+    fn from(_: ManagesieveStartTlsCommand) -> Vec<u8> {
+        b"STARTTLS\r\n".to_vec()
+    }
+}
+
 /// Sends `STARTTLS` and reads its OK, failing with
 /// [`ManagesieveStartTlsError::Injection`] when the host holds bytes
 /// past it.
@@ -160,85 +162,4 @@ pub async fn managesieve_start_tls<V: ManagesieveIo>(
 
     debug!("starttls accepted, ready to upgrade");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::string::ToString;
-
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Managesieve,
-            script::{HANDLE, Step::*, run, script},
-        },
-        rfc5804::starttls::*,
-    };
-
-    const IO: Io<Managesieve> = Io::new();
-
-    #[test]
-    fn success_returns_ok() {
-        let steps = [Write(b"STARTTLS\r\n"), Read(b"OK\r\n")];
-        script(managesieve_start_tls(IO, HANDLE), &steps).unwrap();
-    }
-
-    #[test]
-    fn rejected_returns_rejected_error() {
-        let steps = [
-            Write(b"STARTTLS\r\n"),
-            Read(b"NO \"TLS not available\"\r\n"),
-        ];
-        let err = script(managesieve_start_tls(IO, HANDLE), &steps).unwrap_err();
-
-        let ManagesieveStartTlsError::Rejected(completion) = err else {
-            panic!("expected Rejected, got {err:?}");
-        };
-
-        assert_eq!(completion.to_string(), "NO TLS not available");
-    }
-
-    /// The injected command rides in the same segment as the OK, so the
-    /// server would replay it inside the TLS session: it stays unread.
-    #[test]
-    fn trailing_bytes_refuse_the_upgrade() {
-        let steps = [Write(b"STARTTLS\r\n"), Read(b"OK\r\nNOOP\r\n")];
-        let run = run(managesieve_start_tls(IO, HANDLE), &steps);
-
-        assert!(matches!(
-            run.output,
-            Err(ManagesieveStartTlsError::Injection)
-        ));
-        assert_eq!(run.unread, b"NOOP\r\n");
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let steps = [Write(b"STARTTLS\r\n"), Read(b"")];
-        let err = script(managesieve_start_tls(IO, HANDLE), &steps).unwrap_err();
-
-        assert!(matches!(
-            err,
-            ManagesieveStartTlsError::Send(ManagesieveCommandSendError::Eof)
-        ));
-    }
-
-    /// An OK read before the command was written cannot be its answer:
-    /// the refusal sent after it is.
-    #[test]
-    fn an_ok_read_before_its_command_is_not_its_answer() {
-        let steps = [
-            Read(b"OK\r\nOK \"stale\"\r\n"),
-            Write(b"STARTTLS\r\n"),
-            Read(b"NO \"TLS not available\"\r\n"),
-        ];
-        let exchange = async {
-            managesieve_response_read(IO, HANDLE).await.unwrap();
-            managesieve_start_tls(IO, HANDLE).await
-        };
-        let err = script(exchange, &steps).unwrap_err();
-
-        assert!(matches!(err, ManagesieveStartTlsError::Rejected(_)));
-    }
 }

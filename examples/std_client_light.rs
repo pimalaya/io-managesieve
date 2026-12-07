@@ -1,5 +1,7 @@
-//! The light client: a session opened without TLS nor authentication,
-//! then one method per command.
+//! # Light std client
+//!
+//! A session opened without TLS nor authentication, then one method per
+//! command.
 //!
 //! Nothing here negotiates TLS, so the connection is cleartext: PLAIN
 //! would be refused, which is the point of
@@ -11,7 +13,7 @@
 use std::{env, error::Error};
 
 use io_managesieve::client::{
-    ManagesieveClient, ManagesieveClientStd, ManagesieveClientStdConnectOptions,
+    ManagesieveClient, connect::ManagesieveClientConnectOptions, std::ManagesieveClientStd,
 };
 use url::Url;
 
@@ -19,7 +21,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     env_logger::init();
 
     let url = Url::parse(&env::var("URL")?)?;
-    let opts = ManagesieveClientStdConnectOptions::default();
+    let opts = ManagesieveClientConnectOptions::default();
     let (mut client, capabilities) = ManagesieveClientStd::connect(&url, opts)?;
 
     println!("implementation: {:?}", capabilities.implementation());

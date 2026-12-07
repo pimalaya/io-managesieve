@@ -1,3 +1,5 @@
+//! # SETACTIVE
+//!
 //! The SETACTIVE command, choosing which script filters incoming mail
 //! ([RFC 5804 section 2.8]).
 //!
@@ -112,62 +114,4 @@ pub async fn managesieve_script_activate<V: ManagesieveIo>(
 
     debug!("active script set");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Managesieve,
-            script::{HANDLE, Step::*, script},
-        },
-        rfc5804::{response::ManagesieveResponseCode, setactive::*},
-    };
-
-    const IO: Io<Managesieve> = Io::new();
-
-    #[test]
-    fn success_returns_ok() {
-        let steps = [Write(b"SETACTIVE \"vacationscript\"\r\n"), Read(b"OK\r\n")];
-        let activate = managesieve_script_activate(IO, HANDLE, Some("vacationscript"));
-        script(activate, &steps).unwrap();
-    }
-
-    #[test]
-    fn no_name_deactivates_through_the_empty_name() {
-        let steps = [Write(b"SETACTIVE \"\"\r\n"), Read(b"OK\r\n")];
-        script(managesieve_script_activate(IO, HANDLE, None), &steps).unwrap();
-    }
-
-    #[test]
-    fn an_unknown_name_returns_rejected_error() {
-        let steps = [
-            Write(b"SETACTIVE \"baz\"\r\n"),
-            Read(b"NO (NONEXISTENT) \"There is no script by that name\"\r\n"),
-        ];
-        let err = script(managesieve_script_activate(IO, HANDLE, Some("baz")), &steps).unwrap_err();
-
-        let ManagesieveCommandFailure::Rejected(completion) = &err.failure else {
-            panic!("expected Rejected, got {err:?}");
-        };
-
-        assert_eq!(completion.code, Some(ManagesieveResponseCode::Nonexistent));
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let steps = [Write(b"SETACTIVE \"main\"\r\n"), Read(b"")];
-        let err = script(
-            managesieve_script_activate(IO, HANDLE, Some("main")),
-            &steps,
-        )
-        .unwrap_err();
-
-        assert!(matches!(
-            err.failure,
-            ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof)
-        ));
-    }
 }

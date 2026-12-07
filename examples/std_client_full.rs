@@ -1,8 +1,10 @@
-//! Full std client: pass a URL and credentials, and let
-//! [`ManagesieveClientStd::connect`] open TCP, negotiate TLS, read the
-//! greeting, optionally upgrade via STARTTLS, then run the SASL
-//! exchange. It returns the client together with the capabilities the
-//! server last reported, so no extra round trip is needed to read them.
+//! # Full std client
+//!
+//! Pass a URL and credentials, and let `ManagesieveClientStd::connect` open
+//! TCP, negotiate TLS, read the greeting, optionally upgrade via STARTTLS,
+//! then run the SASL exchange. It returns the client together with the
+//! capabilities the server last reported, so no extra round trip is needed
+//! to read them.
 //!
 //! The TLS provider is the application's: this example takes rustls
 //! with ring, which the development dependencies enable on
@@ -14,7 +16,9 @@
 use std::{env, error::Error};
 
 use io_managesieve::{
-    client::{ManagesieveClient, ManagesieveClientStd, ManagesieveClientStdConnectOptions},
+    client::{
+        ManagesieveClient, connect::ManagesieveClientConnectOptions, std::ManagesieveClientStd,
+    },
     session::ManagesieveSessionOpenOptions,
 };
 use io_sasl::rfc4616::plain::SaslPlainCreds;
@@ -31,7 +35,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         passwd: env::var("PASSWORD")?.into(),
     };
 
-    let opts = ManagesieveClientStdConnectOptions {
+    let opts = ManagesieveClientConnectOptions {
         sasl: Some(creds.into()),
         session: ManagesieveSessionOpenOptions {
             starttls: url.scheme() == "sieve",

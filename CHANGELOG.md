@@ -39,7 +39,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - **BREAKING**: Moved the `client` module, with `ManagesieveClient`, `ManagesieveClientAsync`, `ManagesieveClientError`, `IO`, `HANDLE`, `default_alpn` and `default_port`, under the `client` feature, without std.
 
-  An application implementing the traits on its own host builds with `default-features = false, features = ["client"]`. `ManagesieveClientStd`, `ManagesieveClientStdConnectOptions` and `MANAGESIEVE_READ_TIMEOUT` stay under `std`.
+  An application implementing the traits on its own host builds with `default-features = false, features = ["client"]`. `ManagesieveClientStd` stays under `std`, `ManagesieveClientConnectOptions` and `MANAGESIEVE_READ_TIMEOUT` under `connect`.
 
 - **BREAKING**: Renamed the client traits' script commands after their coroutines, and made every command borrow its arguments.
 
@@ -65,9 +65,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
   A wrapped error is returned by `source()` and no longer repeated in the message: `ManageSieve NOOP failed` no longer ends with its cause, `ManagesieveCommandSendError::Net` reads `ManageSieve command failed`, `ManagesieveSessionOpenError::Net` `ManageSieve session failed`, and `CancelFailed` names the mechanism's failure without its cause. An application prints the whole chain by walking `source()`.
 
+- **BREAKING**: Renamed `ManagesieveClientStdConnectOptions` to `ManagesieveClientConnectOptions`: it holds pimalaya-stream's `Tls` and `Proxy`, no blocking runtime.
+
+- **BREAKING**: Split the `client` module by concern, each item keeping one path.
+
+  `ManagesieveClientError` moved to `client::error`, `ManagesieveClientStd` to `client::std`, `ManagesieveClientConnectOptions` and `MANAGESIEVE_READ_TIMEOUT` to `client::connect`; the traits, `IO` and `HANDLE` stay in `client`. The re-exports `client::default_alpn` and `client::default_port` are gone (use `session::default_alpn` and `session::default_port`), and so are `ManagesieveClientStd::default_alpn` and `ManagesieveClientStd::default_port`.
+
 ### Added
 
-- **BREAKING**: Added `ManagesieveClientStdConnectOptions::read_timeout`, 60 s by default (`client::MANAGESIEVE_READ_TIMEOUT`).
+- Added the `connect` feature and `ManagesieveClientConnectOptions::prepare`, the part of a connect no runtime changes: it checks the network profile, the ALPN and the URL, draws the SCRAM nonce, and returns `ManagesieveClientConnect`, the settings of the host and the session coroutine to pump. It needs pimalaya-stream's `std`, not its `net`; `std` implies it.
+
+- **BREAKING**: Added `ManagesieveClientConnectOptions::read_timeout`, 60 s by default (`client::connect::MANAGESIEVE_READ_TIMEOUT`).
 
   A read waiting on a silent server fails rather than blocking. It bounds the connect, through a proxy or not, the TLS handshake of the connect and of STARTTLS, and each write to a server that stops reading as well, as the read, connect and write timeouts of pimalaya-stream's `NetHost`, each socket operation having the whole timeout; the name resolution and a Unix-domain connect wait for ever. A caller building the options as a struct literal adds the field or `..Default::default()`.
 

@@ -1,3 +1,5 @@
+//! # Dripped reads
+//!
 //! What a response costs when it arrives a few bytes at a time.
 //!
 //! A peer chooses how its bytes are split over the reads, so the work a

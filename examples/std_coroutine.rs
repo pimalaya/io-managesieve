@@ -1,3 +1,5 @@
+//! # Coroutines by hand
+//!
 //! Drives the coroutines by hand over a blocking std stream: read the
 //! greeting, authenticate, list the scripts, log out.
 //!

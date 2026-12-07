@@ -1,3 +1,5 @@
+//! # Whole exchanges
+//!
 //! Whole exchanges against a scripted server, over a real socket.
 //!
 //! The unit tests next to each coroutine feed it bytes directly, which
@@ -19,8 +21,8 @@ use std::{
 
 use io_managesieve::{
     client::{
-        ManagesieveClient, ManagesieveClientError, ManagesieveClientStd,
-        ManagesieveClientStdConnectOptions,
+        ManagesieveClient, connect::ManagesieveClientConnectOptions, error::ManagesieveClientError,
+        std::ManagesieveClientStd,
     },
     rfc5804::{
         authenticate::ManagesieveAuthenticateOptions,
@@ -276,7 +278,7 @@ fn an_unsupported_mechanism_is_named_rather_than_skipped() {
 
 mod connect {
     use io_managesieve::{
-        client::{ManagesieveClientStd, ManagesieveClientStdConnectOptions},
+        client::{connect::ManagesieveClientConnectOptions, std::ManagesieveClientStd},
         session::{ManagesieveSessionOpenError, ManagesieveSessionOpenOptions},
     };
     use io_sasl::mechanism::SaslMechanism;
@@ -297,7 +299,7 @@ mod connect {
 
         let url = Url::parse(&format!("sieve://{address}")).unwrap();
 
-        let opts = ManagesieveClientStdConnectOptions {
+        let opts = ManagesieveClientConnectOptions {
             proxy: Proxy::None,
             sasl: Some(plain()),
             session: ManagesieveSessionOpenOptions {
@@ -319,7 +321,7 @@ mod connect {
     fn a_cleartext_session_refuses_to_send_the_password_by_default() {
         let (address, server) = spawn(Vec::new());
         let url = Url::parse(&format!("sieve://{address}")).unwrap();
-        let opts = ManagesieveClientStdConnectOptions {
+        let opts = ManagesieveClientConnectOptions {
             proxy: Proxy::None,
             sasl: Some(plain()),
             ..Default::default()
@@ -329,7 +331,7 @@ mod connect {
 
         assert!(matches!(
             err,
-            io_managesieve::client::ManagesieveClientError::SessionOpen(
+            io_managesieve::client::error::ManagesieveClientError::SessionOpen(
                 ManagesieveSessionOpenError::CleartextAuth(SaslMechanism::Plain)
             )
         ));
@@ -358,7 +360,7 @@ fn serve(
 ) {
     let (address, server) = spawn(script);
     let url = Url::parse(&format!("sieve://{address}")).unwrap();
-    let opts = ManagesieveClientStdConnectOptions {
+    let opts = ManagesieveClientConnectOptions {
         proxy: Proxy::None,
         ..Default::default()
     };

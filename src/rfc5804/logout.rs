@@ -1,3 +1,5 @@
+//! # LOGOUT
+//!
 //! The LOGOUT command, ending a session cleanly ([RFC 5804 section
 //! 2.3]).
 //!
@@ -93,50 +95,4 @@ pub async fn managesieve_logout<V: ManagesieveIo>(
 
     debug!("session closed");
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::string::ToString;
-
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Managesieve,
-            script::{HANDLE, Step::*, script},
-        },
-        rfc5804::logout::*,
-    };
-
-    const IO: Io<Managesieve> = Io::new();
-
-    #[test]
-    fn success_returns_ok() {
-        let steps = [Write(b"LOGOUT\r\n"), Read(b"OK\r\n")];
-        script(managesieve_logout(IO, HANDLE), &steps).unwrap();
-    }
-
-    #[test]
-    fn rejected_returns_rejected_error() {
-        let steps = [Write(b"LOGOUT\r\n"), Read(b"NO \"what\"\r\n")];
-        let err = script(managesieve_logout(IO, HANDLE), &steps).unwrap_err();
-
-        let ManagesieveCommandFailure::Rejected(completion) = &err.failure else {
-            panic!("expected Rejected, got {err:?}");
-        };
-
-        assert_eq!(completion.to_string(), "NO what");
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let steps = [Write(b"LOGOUT\r\n"), Read(b"")];
-        let err = script(managesieve_logout(IO, HANDLE), &steps).unwrap_err();
-
-        assert!(matches!(
-            err.failure,
-            ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof)
-        ));
-    }
 }

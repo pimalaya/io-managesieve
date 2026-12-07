@@ -1,3 +1,5 @@
+//! # CHECKSCRIPT
+//!
 //! The CHECKSCRIPT command, compiling a script without storing it
 //! ([RFC 5804 section 2.12]).
 //!
@@ -115,73 +117,4 @@ pub async fn managesieve_script_check<V: ManagesieveIo>(
 
     debug!("script compiles");
     Ok(response.completion.warnings().map(str::to_string))
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::string::ToString;
-
-    use io_free::io::Io;
-
-    use crate::{
-        coroutine::{
-            Managesieve,
-            script::{HANDLE, Step::*, script},
-        },
-        rfc5804::checkscript::*,
-    };
-
-    const IO: Io<Managesieve> = Io::new();
-
-    #[test]
-    fn success_returns_no_warning() {
-        let steps = [
-            Write(b"CHECKSCRIPT {9+}\r\n#comment\n\r\n"),
-            Read(b"OK\r\n"),
-        ];
-        let check = managesieve_script_check(IO, HANDLE, b"#comment\n");
-
-        assert_eq!(script(check, &steps).unwrap(), None);
-    }
-
-    #[test]
-    fn success_with_warnings_returns_their_text() {
-        let steps = [
-            Write(b"CHECKSCRIPT {9+}\r\n#comment\n\r\n"),
-            Read(b"OK (WARNINGS) \"line 1: nothing happens\"\r\n"),
-        ];
-        let check = managesieve_script_check(IO, HANDLE, b"#comment\n");
-
-        assert_eq!(
-            script(check, &steps).unwrap().unwrap(),
-            "line 1: nothing happens"
-        );
-    }
-
-    #[test]
-    fn a_syntax_error_returns_rejected_error() {
-        let steps = [
-            Write(b"CHECKSCRIPT {20+}\r\nInvalidSieveCommand\n\r\n"),
-            Read(b"NO \"line 2: Syntax error\"\r\n"),
-        ];
-        let check = managesieve_script_check(IO, HANDLE, b"InvalidSieveCommand\n");
-        let err = script(check, &steps).unwrap_err();
-
-        let ManagesieveCommandFailure::Rejected(completion) = &err.failure else {
-            panic!("expected Rejected, got {err:?}");
-        };
-
-        assert_eq!(completion.to_string(), "NO line 2: Syntax error");
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let steps = [Write(b"CHECKSCRIPT {0+}\r\n\r\n"), Read(b"")];
-        let err = script(managesieve_script_check(IO, HANDLE, b""), &steps).unwrap_err();
-
-        assert!(matches!(
-            err.failure,
-            ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof)
-        ));
-    }
 }
