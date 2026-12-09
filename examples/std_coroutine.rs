@@ -22,7 +22,7 @@ use std::{
 use io_free::{
     buffer::ReadBuffer,
     io::Io,
-    net::{Handle, NetOutput, NetYield},
+    net::{Handle, NetOutput, NetReadParams, NetWriteParams, NetYield},
     pump::{Pump, PumpState},
 };
 use io_managesieve::{
@@ -105,11 +105,11 @@ fn run<F: Future>(stream: &mut TcpStream, buffer: &mut ReadBuffer, coroutine: F)
                 request,
                 mut answer,
             } => match request {
-                ManagesieveYield::Net(NetYield::Write((_, bytes))) => {
+                ManagesieveYield::Net(NetYield::Write(NetWriteParams { bytes, .. })) => {
                     stream.write_all(&bytes).expect("should write");
                     answer.reply(ManagesieveOutput::Net(NetOutput::Write(Ok(()))));
                 }
-                ManagesieveYield::Net(NetYield::Read((handle, _))) => {
+                ManagesieveYield::Net(NetYield::Read(NetReadParams { handle, .. })) => {
                     let spare = answer.spare(handle).expect("should have room");
                     let n = stream.read(spare).expect("should read");
                     answer.filled(handle, n);

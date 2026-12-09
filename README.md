@@ -4,10 +4,10 @@ ManageSieve client library for Rust
 
 Sieve is the language a mail server runs to file, forward and answer incoming mail on a user's behalf. ManageSieve is how that user edits those scripts on a server they cannot log into. This library speaks the protocol and leaves the language to the server, which is what compiles a script and says where it went wrong.
 
-This library is composed of 2 feature-gated layers:
+This library is composed of 2 layers, both no_std, behind the `client` feature (enabled by default):
 
-- Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free): no_std-compatible `async fn` containing the whole ManageSieve logic, run by any host with a pump
-- High-level **std client**: a blocking client on pimalaya-stream's network host, opening TCP, TLS and the whole session for you
+- Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free): `async fn`s containing the whole ManageSieve logic, run by any host, blocking or async
+- High-level **commands**: `ManagesieveRun` and `ManagesieveRunAsync`, io-free's runners extended with the ManageSieve commands, called on the application's `app!` catalogue; the sockets, TLS, proxy, deadlines and the random bytes of the SCRAM nonce belong to its net and random modules ([io-free-hosts](https://github.com/pimalaya/io-free-hosts) ships them)
 
 ## Table of contents
 
@@ -29,11 +29,10 @@ This library is composed of 2 feature-gated layers:
 - **Session opening in one coroutine**: transport, greeting, TLS upgrade and authentication in order, so an async caller inherits the ordering instead of rewriting it.
 - **Cleartext credentials refused by default**: a password or a bearer token does not travel over an unencrypted connection unless the caller says so.
 - **STARTTLS injection refused**: bytes riding along with the upgrade reply end the session instead of being replayed inside it.
-- **Client traits**: `ManagesieveClient` and `ManagesieveClientAsync` carry every command over one `run` method an application implements on its own host (requires `client` feature).
+- **Commands on any runtime**: blocking or async, the same commands run on the application's catalogue, whatever its net module, a session lost on a BYE or a stream out of step refusing the next command unwritten.
 - **Response codes read, not guessed**: a missing script, a taken name, a quota and a compilation warning each arrive as themselves rather than as text to grep.
 - **Literals handled both ways**: a script, a name or an error message travels whole, newlines and quotes included, in either direction.
-- **Runtime-free connect**: the options, their checks and the session to pump, prepared once so a runtime of yours only builds its host and pumps (requires `connect` feature).
-- Standard, blocking client opening the whole session from a URL, with a 60 s read deadline by default (requires `std` feature, enabled by default). The crate picks no TLS provider: the application enables one on [pimalaya-stream](https://github.com/pimalaya/stream) (`rustls-ring`, `rustls-aws` or `native-tls`).
+- **Session from a URL**: `sieve://`, `sieves://` and `unix://` read into a transport (requires `url` feature).
 
 > [!TIP]
 > I/O ManageSieve is written in [Rust](https://www.rust-lang.org/) and uses [cargo features](https://doc.rust-lang.org/cargo/reference/features.html) to gate its layers. The default feature set is declared in [Cargo.toml](./Cargo.toml) or on [docs.rs](https://docs.rs/crate/io-managesieve/latest/features).
@@ -56,11 +55,41 @@ The `sieve://` URL scheme of RFC 5804 section 3 is read for the server it names.
 
 ## Usage
 
-The whole API is documented on [docs.rs](https://docs.rs/io-managesieve/latest/io_managesieve), including a runnable snippet for every coroutine and client.
+An application declares its catalogue once with io-free's `app!`, opens a session on it, then calls the commands of `ManagesieveRun`, lending each the `ManagesieveSession` it opened:
+
+```rust,ignore
+use io_managesieve::{
+    client::ManagesieveRun,
+    session::{ManagesieveSessionOpenOptions, ManagesieveSessionTransport},
+};
+
+io_free::app! {
+    net: io_free_hosts::net::std;
+    env: io_free_hosts::env::std;
+    random: io_free_hosts::random;
+}
+
+let mut app = App::new(&config);
+
+let transport = ManagesieveSessionTransport::from_url(&url)?;
+let opts = ManagesieveSessionOpenOptions::default();
+let (mut session, data) = app.managesieve_session_open(&transport, Some(sasl), opts)?;
+
+for script in app.managesieve_script_list(&mut session)? {
+    println!("{script}");
+}
+
+app.managesieve_logout(&mut session)?;
+app.close(session.handle)?;
+```
+
+An async catalogue (`app_async!`) runs the same commands through `ManagesieveRunAsync`, each a `Send` future.
+
+See documentation at [docs.rs](https://docs.rs/io-managesieve/latest/io_managesieve), including a runnable snippet for every coroutine.
 
 ## Examples
 
-Complete runnable programs live in [./examples](./examples); [./tests](./tests) drives whole exchanges against a scripted server and demonstrates the same API.
+Complete runnable programs live in [./examples](./examples); [./tests](./tests) runs whole sessions on a test catalogue over a scripted server and demonstrates the same API.
 
 ## License
 

@@ -20,7 +20,7 @@ use std::pin::pin;
 use io_free::{
     buffer::ReadBuffer,
     io::Io,
-    net::{Handle, NetYield},
+    net::{Handle, NetWriteParams, NetYield},
     pump::{Pump, PumpState},
 };
 use io_managesieve::{
@@ -93,7 +93,7 @@ fn command(sasl: Sasl, opts: ManagesieveAuthenticateOptions) -> Vec<u8> {
 
     match pump.resume() {
         PumpState::Yielded {
-            request: ManagesieveYield::Net(NetYield::Write((_, bytes))),
+            request: ManagesieveYield::Net(NetYield::Write(NetWriteParams { bytes, .. })),
             answer,
         } => {
             drop(answer);

@@ -24,12 +24,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: The response vocabulary alone, no_std and no coroutine
         run: nix develop -c cargo test --no-default-features
-      - name: The coroutines alone, no_std and no blocking client
+      - name: The coroutines and the extension traits, no SASL extra
         run: nix develop -c cargo test --no-default-features --features client
-      - name: The url scheme table, without the blocking client
+      - name: The url scheme table
         run: nix develop -c cargo test --no-default-features --features client,url
-      - name: The client traits and the blocking client, no TLS provider
-        run: nix develop -c cargo test --no-default-features --features std
       - name: The default set
         run: nix develop -c cargo test
 

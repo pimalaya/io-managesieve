@@ -20,7 +20,7 @@ mod send {
     use io_free::{
         buffer::ReadBuffer,
         io::Io,
-        net::{NetError, NetYield},
+        net::{NetError, NetReadParams, NetYield},
         pump::{Pump, PumpState},
     };
     use io_managesieve::{
@@ -206,7 +206,7 @@ mod send {
         loop {
             match pump.resume() {
                 PumpState::Yielded {
-                    request: ManagesieveYield::Net(NetYield::Read((handle, _))),
+                    request: ManagesieveYield::Net(NetYield::Read(NetReadParams { handle, .. })),
                     mut answer,
                 } => {
                     let bytes = reads.next().copied().unwrap_or_default();

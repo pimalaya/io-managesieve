@@ -6,9 +6,9 @@
 //!
 //! I/O-free ManageSieve client coroutines on [io-free](io_free): every
 //! network exchange is a plain `async fn` asking its host for reads and
-//! writes instead of performing I/O itself, so the caller owns the
-//! socket and pumps the coroutine (see the std feature for a ready-made
-//! std-blocking host).
+//! writes instead of performing I/O itself. An application runs them on
+//! the catalogue it declares with io-free's `app!`, through the extension
+//! traits of [`client`].
 //!
 //! ManageSieve ([RFC 5804]) is how a user edits the Sieve scripts a
 //! sealed mail server runs on their behalf: list them, download one,
@@ -21,14 +21,11 @@
 //!
 //! The response vocabulary ([`rfc5804::response`]) is always compiled.
 //! `client`, on by default, adds the coroutines, the session, the command
-//! modules and the client traits, with base64, io-free, io-sasl, log and
-//! secrecy; `scram` and `cram-md5` add their SASL mechanisms to it, and
-//! `url` the session's URL reading. `connect` adds the runtime-free part
-//! of a connect (the options, the checks, the session to pump), with
-//! pimalaya-stream's TLS and proxy types, `rand` and `url`; `std`, on by
-//! default, adds to it the blocking client on pimalaya-stream's network
-//! host. The crate picks no TLS provider: the application enables one on
-//! pimalaya-stream.
+//! modules and the extension traits, with base64, io-free, io-sasl, log
+//! and secrecy; `scram`, on by default, and `cram-md5` add their SASL
+//! mechanisms to it, and `url` the session's URL reading. The crate ships
+//! no client building its own host: the TLS provider, the proxy and the
+//! deadlines are the catalogue's net module's.
 //!
 //! ## The coroutine contract
 //!
@@ -36,13 +33,14 @@
 //! token and the handle of the stream it runs on, bounded by the
 //! requests it asks ([`coroutine::ManagesieveIo`] for a command,
 //! [`coroutine::ManagesieveSessionIo`] for the session), so it runs over
-//! [`coroutine::Managesieve`] or over any vocabulary of the application
-//! holding those requests. A host runs it with io-free's
-//! [`Pump`](io_free::pump::Pump), answering each read into its own read
-//! buffer: the bytes a response left unread stay there for the next
-//! coroutine on the stream. Each module ships a runnable example of the
-//! pump loop, and [`client::std::ManagesieveClientStd`] implements it once
-//! over pimalaya-stream.
+//! an application's catalogue or over [`coroutine::Managesieve`]. A host
+//! runs it with io-free's [`Pump`](io_free::pump::Pump), answering each
+//! read into its own read buffer: the bytes a response left unread stay
+//! there for the next coroutine on the stream. Each module ships a
+//! runnable example of the pump loop, and [`client`] generates one
+//! command per coroutine with io-free's `run_traits!`
+//! ([`client::ManagesieveRun`] and [`client::ManagesieveRunAsync`]), each
+//! lent a [`client::ManagesieveSession`].
 //!
 //! Most coroutines run their wire exchange through
 //! [`send::managesieve_send`], which writes the command then reads its
@@ -66,10 +64,10 @@
 //! defines the vocabulary and the bounds the coroutines ask, [`send`]
 //! the command exchange, [`session`] the session-opening coroutines,
 //! the private utils module the ACAP-style lexer and quoting the
-//! protocol borrows, and [`client`] the client traits, their error, the
-//! runtime-free connect preparation (connect feature) and the optional
-//! std-blocking client (std feature), exposing one method per command
-//! plus an end-to-end connect covering transport, STARTTLS and SASL.
+//! protocol borrows, and [`client`] the extension traits, the session
+//! they lend each command from run to run and their error, exposing one
+//! method per command plus a session opening covering the connection,
+//! STARTTLS and SASL.
 //!
 //! ## One coroutine for every mechanism
 //!
@@ -89,8 +87,10 @@
 //! authenticated session: the connection, the greeting, the optional
 //! STARTTLS upgrade with a second capability read over TLS, and the SASL
 //! exchange. It asks transport requests (connect this socket, upgrade
-//! that one) alongside the usual reads and writes, so a host on any
+//! that one) alongside the usual reads and writes, so a catalogue on any
 //! runtime answers them with its own sockets and inherits the ordering.
+//! [`client::ManagesieveRun::managesieve_session_open`] runs it, drawing
+//! a SCRAM client nonce from the catalogue's random module first.
 //!
 //! By default the session refuses to send a password or a bearer token
 //! over a cleartext connection, which is the configuration RFC 5804
@@ -98,8 +98,8 @@
 //!
 //! ## Conventions
 //!
-//! The crate is unconditionally no_std; alloc is always required, std
-//! only under the std feature. Public items carry the bare
+//! The crate is unconditionally no_std and never needs std; alloc is
+//! always required. Public items carry the bare
 //! Managesieve domain prefix (the protocol is not versioned, its
 //! VERSION capability naming the specification rather than a wire
 //! format). Coroutine errors normalise to the shape "ManageSieve
@@ -113,8 +113,6 @@
 //! [RFC 5804]: https://www.rfc-editor.org/rfc/rfc5804
 
 extern crate alloc;
-#[cfg(feature = "std")]
-extern crate std;
 
 #[cfg(feature = "client")]
 #[cfg_attr(docsrs, doc(cfg(feature = "client")))]

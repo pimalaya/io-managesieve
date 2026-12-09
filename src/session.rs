@@ -8,7 +8,7 @@
 //! capabilities rather than a banner, that STARTTLS is only offered on
 //! a cleartext transport, that the capabilities are re-read once TLS is
 //! up rather than carried across, and which mechanisms may not travel
-//! in the clear. Holding all of that in a std client would put it out
+//! in the clear. Holding all of that in a host would put it out
 //! of reach of every other runtime, so it lives here as a coroutine
 //! instead.
 //!
@@ -18,7 +18,10 @@
 //! its runtime has, and inherits the ordering for free. It runs
 //! [`managesieve_session_connect`], then [`managesieve_session_start`]
 //! on the handle the connection gave: a host kept alive after a failed
-//! start runs the two itself and closes that handle.
+//! start runs the two itself and closes that handle, as
+//! [`ManagesieveRun::managesieve_session_open`] does.
+//!
+//! [`ManagesieveRun::managesieve_session_open`]: crate::client::ManagesieveRun::managesieve_session_open
 //!
 //! ManageSieve has no pre-authenticated greeting, so authentication is
 //! skipped only when no mechanism is given, which is what a local
@@ -82,8 +85,8 @@
 //!             ManagesieveYield::Net(NetYield::Write(_)) => {
 //!                 todo!("write the bytes")
 //!             }
-//!             ManagesieveYield::Net(NetYield::Close(_)) => {
-//!                 todo!("close the stream")
+//!             ManagesieveYield::Net(_) => {
+//!                 unreachable!("the session asks nothing else")
 //!             }
 //!         },
 //!         PumpState::Complete(output) => break output.unwrap(),
@@ -101,7 +104,10 @@ use alloc::{string::String, vec::Vec};
 
 use io_free::{
     io::Io,
-    net::{Handle, NetEndpoint, NetError, NetProfile},
+    net::{
+        Handle, NetError,
+        connect::{NetEndpoint, NetProfile},
+    },
 };
 use io_sasl::mechanism::{Sasl, SaslMechanism};
 #[cfg(feature = "scram")]
@@ -234,7 +240,7 @@ impl From<NetError> for ManagesieveSessionOpenError {
 ///
 /// The scheme table that maps a ManageSieve URL onto one of these
 /// variants is protocol knowledge, so it lives here rather than in the
-/// transport layer; see [`ManagesieveSessionTransport::from_url`].
+/// transport layer; see `from_url` (`url` feature).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ManagesieveSessionTransport {
     /// Plain TCP, the `sieve://` scheme. Pair it with
@@ -361,7 +367,7 @@ pub struct ManagesieveSessionOpenOptions {
     /// [`default_alpn`]).
     pub alpn: Vec<String>,
     /// The network settings the connection opens with, as the
-    /// application numbers them; the host maps it to its TLS and proxy.
+    /// application numbers them; the host maps it to its TLS settings.
     pub profile: NetProfile,
 }
 

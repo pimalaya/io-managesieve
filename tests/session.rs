@@ -14,7 +14,10 @@ mod session {
 
     use io_free::{
         io::Io,
-        net::{Handle, NetEndpoint, NetProfile},
+        net::{
+            Handle,
+            connect::{NetEndpoint, NetProfile},
+        },
     };
     #[cfg(feature = "scram")]
     use io_managesieve::rfc5804::authenticate::ManagesieveAuthenticateError;

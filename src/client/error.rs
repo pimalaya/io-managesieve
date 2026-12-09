@@ -1,13 +1,11 @@
 //! # ManageSieve client error
 //!
-//! [`ManagesieveClientError`], the error of every client surface, and the
-//! rule telling whether it lost the connection.
+//! [`ManagesieveClientError`], the error of every command of the extension
+//! traits, and the rule telling whether it lost the connection.
 
 use core::{error::Error, fmt};
 
-use alloc::{boxed::Box, string::String, vec::Vec};
-
-use io_free::net::{NetError, NetProfile};
+use io_free::{net::NetError, random::RandomError};
 
 use crate::{
     rfc5804::{
@@ -22,7 +20,7 @@ use crate::{
     session::ManagesieveSessionOpenError,
 };
 
-/// Errors returned by the client surfaces.
+/// Errors returned by the commands of the extension traits.
 #[derive(Debug)]
 pub enum ManagesieveClientError {
     /// A command failed, one of those with no failure of their own: its
@@ -40,25 +38,9 @@ pub enum ManagesieveClientError {
     Raw(ManagesieveRawError),
     /// The session-opening coroutine failed.
     SessionOpen(ManagesieveSessionOpenError),
-    /// The ALPN protocols of the TLS options and of the session options
-    /// differ, so a connect cannot tell which to offer.
-    AlpnConflict {
-        /// The ALPN protocols of the TLS options.
-        tls: Vec<String>,
-        /// The ALPN protocols of the session options.
-        session: Vec<String>,
-    },
-    /// The session options name a network profile other than the
-    /// default, while a host built from the connect options holds the
-    /// settings of profile 0 only: the connect fails before any socket.
-    ProfileUnsupported(NetProfile),
-    /// The implementor's own transport failed.
-    ///
-    /// The std client reports its network failures through the coroutine
-    /// errors; this variant exists for implementors whose failures are
-    /// something else, such as a JNI upcall or a runtime-specific socket
-    /// error.
-    Transport(Box<dyn Error + Send + Sync>),
+    /// The SCRAM client nonce could not be drawn: the catalogue's random
+    /// module failed, before any connection.
+    Random(RandomError),
     /// An earlier command lost the connection (see
     /// [`is_connection_lost`](Self::is_connection_lost)), so this one
     /// was refused unwritten: what is left of a response on the stream
@@ -79,8 +61,9 @@ impl ManagesieveClientError {
     /// written or whose reply was not read whole, a challenge left
     /// unanswered, a greeting or a STARTTLS OK carrying more bytes (the
     /// session refused, the server waiting for a TLS handshake after
-    /// STARTTLS), a failed TLS upgrade, a failure of the implementor's
-    /// transport, and [`ConnectionLost`](Self::ConnectionLost) itself.
+    /// STARTTLS), a failed TLS upgrade, a request refused on a stream a
+    /// dropped run left out of step (io-free's `NetOutOfStep`), and
+    /// [`ConnectionLost`](Self::ConnectionLost) itself.
     ///
     /// The session ends on a BYE, whichever command it answered, the
     /// server closing the connection after it, and on an AUTHENTICATE the
@@ -119,7 +102,6 @@ impl ManagesieveClientError {
 
         match self {
             Self::ConnectionLost
-            | Self::Transport(_)
             | Self::Raw(ManagesieveRawError::Send(_))
             | Self::SessionOpen(Session::Net(_)) => true,
             Self::Command(err) | Self::ScriptGet(ManagesieveScriptGetError::Command(err)) => {
@@ -168,8 +150,7 @@ impl ManagesieveClientError {
                 | Session::StartTlsUnsupported
                 | Session::CleartextAuth(_),
             )
-            | Self::AlpnConflict { .. }
-            | Self::ProfileUnsupported(_) => false,
+            | Self::Random(_) => false,
             #[cfg(feature = "url")]
             Self::SessionOpen(Session::UrlMissingHost(_) | Session::UrlUnsupportedScheme(..)) => {
                 false
@@ -204,9 +185,7 @@ impl ManagesieveClientError {
             | Self::ScriptGet(_)
             | Self::Raw(_)
             | Self::SessionOpen(_)
-            | Self::AlpnConflict { .. }
-            | Self::ProfileUnsupported(_)
-            | Self::Transport(_)
+            | Self::Random(_)
             | Self::ConnectionLost => None,
         }
     }
@@ -222,16 +201,7 @@ impl fmt::Display for ManagesieveClientError {
             Self::ScriptGet(err) => fmt::Display::fmt(err, f),
             Self::Raw(err) => fmt::Display::fmt(err, f),
             Self::SessionOpen(err) => fmt::Display::fmt(err, f),
-            Self::AlpnConflict { tls, session } => write!(
-                f,
-                "ManageSieve ALPN conflict: TLS options offer {tls:?}, session options {session:?}"
-            ),
-            Self::ProfileUnsupported(profile) => write!(
-                f,
-                "ManageSieve network profile {} unsupported: the std client connects with profile 0 only",
-                profile.0
-            ),
-            Self::Transport(err) => fmt::Display::fmt(err, f),
+            Self::Random(_) => f.write_str("ManageSieve SCRAM client nonce failed"),
             Self::ConnectionLost => {
                 f.write_str("ManageSieve connection lost: reconnect before sending a command")
             }
@@ -249,8 +219,8 @@ impl Error for ManagesieveClientError {
             Self::ScriptGet(err) => err.source(),
             Self::Raw(err) => err.source(),
             Self::SessionOpen(err) => err.source(),
-            Self::Transport(err) => err.source(),
-            _ => None,
+            Self::Random(err) => Some(err),
+            Self::ConnectionLost => None,
         }
     }
 }
@@ -294,5 +264,11 @@ impl From<ManagesieveRawError> for ManagesieveClientError {
 impl From<ManagesieveSessionOpenError> for ManagesieveClientError {
     fn from(err: ManagesieveSessionOpenError) -> Self {
         Self::SessionOpen(err)
+    }
+}
+
+impl From<RandomError> for ManagesieveClientError {
+    fn from(err: RandomError) -> Self {
+        Self::Random(err)
     }
 }

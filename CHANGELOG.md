@@ -9,13 +9,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 ### Changed
 
 - Raised the minimum supported Rust version to 1.92, the single MSRV of the Pimalaya io-* family.
+- **BREAKING**: Replaced the clients with `client::ManagesieveRun` and `client::ManagesieveRunAsync`, io-free's extension traits of `Run` and `RunAsync`, run on the catalogue an application declares with io-free's `app!`.
+
+  The crate builds no host any more: the catalogue's net module owns the TLS settings, the proxy and the deadlines. `ManagesieveClientStd`, `ManagesieveClient`, `ManagesieveClientAsync`, `client::IO`, `client::HANDLE`, `ManagesieveClientConnectOptions` with its `prepare`, `ManagesieveClientConnect` and `MANAGESIEVE_READ_TIMEOUT` are gone, and so are the `connect` and `std` features (the defaults are `client` and `scram`) and the pimalaya-stream and rand dependencies. Each command is named after its coroutine and lent a `client::ManagesieveSession { handle, lost }` first: `client.script_list()` is `app.managesieve_script_list(&mut session)`, `client.noop(tag)` is `app.managesieve_noop(&mut session, tag)`, and so on. `ManagesieveClientStd::connect(&url, opts)` is `app.managesieve_session_open(&transport, sasl, session_opts)`, the transport read with `ManagesieveSessionTransport::from_url` (`url` feature), returning the session and the `ManagesieveSessionOpenData`; it draws the SCRAM client nonce a caller left empty from the catalogue's random module (`client::ManagesieveRunIo` asks io-free's `NetIo` and `RandomIo`) and closes the stream when the opening fails after the connection. A lost session refuses every command unwritten with `ConnectionLost`, a stream a dropped run left out of step (io-free's `NetOutOfStep`) losing it too; `ManagesieveSession::guard` runs a coroutine by hand under that rule. `ManagesieveClientError::AlpnConflict`, `ProfileUnsupported` and `Transport` are gone, `Random` is added. A catalogue reading scripts larger than 1 MiB sizes `App::buffers` to twice `send::MAX_RESPONSE`.
+
 - **BREAKING**: Ported the client onto [io-free](https://github.com/pimalaya/io-free).
 
   Every coroutine is now an `async fn(io, handle, ...)` asking network requests of a vocabulary a host answers, in place of `ManagesieveCoroutine::resume(Option<&[u8]>)` with the `WantsRead` and `WantsWrite` yields. `ManagesieveFooBar::new(..)` becomes `managesieve_foo_bar(io, handle, ..)` (`ManagesieveScriptGet` is `managesieve_script_get`, `ManagesieveStartTls` is `managesieve_start_tls`, `ManagesieveAuthenticate` is `managesieve_authenticate`, and so on); commands, options and outputs keep their names, and so do the errors but those of the eleven commands with no failure of their own (`ManagesieveCommandError`, below). `coroutine::Managesieve` is the vocabulary of the commands, `ManagesieveIo` and `ManagesieveSessionIo` the bounds a host's own vocabulary meets. `ManagesieveCoroutine`, `ManagesieveCoroutineState`, the 0.6.0 `ManagesieveYield` enum and the `managesieve_try!` macro are gone.
 
 - **BREAKING**: Embedded io-free's whole network group in `coroutine::Managesieve` (`Net(group io_free::net_group)`).
 
-  The vocabulary's requests are `ManagesieveYield::Net(NetYield::Read(..))` and so on, `ManagesieveOutput` likewise (`ManagesieveOutput::Net(NetOutput::Write(..))`), and it asks `NetClose` too, so a host's match answers `NetYield::Close`. A host on pimalaya-stream answers the whole group with `NetHost::answer(ask, answer)` in one arm. A vocabulary holding a group has no generated `ManagesieveYield::forward` nor `Relay` impl: a layer writes `ManagesieveYield::Net(ask) => ask.forward(io, answer)`, its own vocabulary yielding `NetClose` as well.
+  The vocabulary's requests are `ManagesieveYield::Net(NetYield::Read(..))` and so on, `ManagesieveOutput` likewise (`ManagesieveOutput::Net(NetOutput::Write(..))`), and it asks `NetClose` too, so a host's match answers `NetYield::Close`, and ends with a fallback arm for the requests of the group the coroutines never ask. The requests carry named params (`NetYield::Read(NetReadParams { handle, .. })`, `NetYield::Write(NetWriteParams { bytes, .. })`), and `NetEndpoint` and `NetProfile` live in `io_free::net::connect`. A vocabulary holding a group has no generated `ManagesieveYield::forward` nor `Relay` impl: a layer writes `ManagesieveYield::Net(ask) => ask.forward(io, answer)`, its own vocabulary yielding `NetClose` as well.
 
 - **BREAKING**: Replaced `send::ManagesieveCommandSend` and `ManagesieveResponseRead` with `send::managesieve_send` and `managesieve_response_read`, returning the `ManagesieveResponse` itself.
 
@@ -29,21 +33,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
   `ManagesieveSessionOpenOptions` gains `alpn` and `profile`, STARTTLS over a local socket fails with `StartTlsOverUnix` (it was `StartTlsOverTls`), and a host failure is `ManagesieveSessionOpenError::Net`.
 
-- **BREAKING**: Moved the std client onto pimalaya-stream's `NetHost`, built by `ManagesieveClientStd::connect` only.
+- **BREAKING**: Removed the `rustls-ring`, `rustls-aws`, `native-tls` and `vendored` features, the `anyhow` dependency and `ManagesieveClientError::Tls` and `Io`: the TLS provider is the catalogue's net module's.
 
-  `ManagesieveClientStd::new(stream)`, `set_stream`, the public `stream` field and the `ManagesieveStream` trait are gone. `ManagesieveClient::run` and `ManagesieveClientAsync::run` take the coroutine future, the commands running on `handle()`, `client::HANDLE` by default. The `run` docs of both traits say the coroutines read with no deadline of their own, a host setting its own.
-
-- **BREAKING**: Removed the `rustls-ring`, `rustls-aws`, `native-tls` and `vendored` features, the `anyhow` dependency and `ManagesieveClientError::Tls` and `Io`.
-
-  An application picks its TLS provider on pimalaya-stream. `std` now pulls `url`, pimalaya-stream with `net` and `rand`, and joins the defaults (`["client", "scram", "std"]`). Without a provider, a TLS connect or upgrade fails at run time.
-
-- **BREAKING**: Moved the `client` module, with `ManagesieveClient`, `ManagesieveClientAsync`, `ManagesieveClientError`, `IO`, `HANDLE`, `default_alpn` and `default_port`, under the `client` feature, without std.
-
-  An application implementing the traits on its own host builds with `default-features = false, features = ["client"]`. `ManagesieveClientStd` stays under `std`, `ManagesieveClientConnectOptions` and `MANAGESIEVE_READ_TIMEOUT` under `connect`.
-
-- **BREAKING**: Renamed the client traits' script commands after their coroutines, and made every command borrow its arguments.
-
-  `list_scripts` is `script_list`, `get_script` `script_get`, `put_script` `script_put`, `check_script` `script_check`, `activate_script` `script_activate`, `delete_script` `script_delete` and `rename_script` `script_rename`. The commands take `noop(Option<&str>)`, `have_space(&str, u32)`, `script_get(&str)`, `script_put(&str, &[u8])`, `script_check(&[u8])`, `script_activate(Option<&str>)`, `script_delete(&str)`, `script_rename(&str, &str)` and `raw(&[u8])`; a caller passing `String::from("main")` or `script.to_vec()` passes `"main"` or `&script`.
+- **BREAKING**: Made the commands borrow their arguments: `managesieve_noop(&mut session, Option<&str>)`, `managesieve_have_space(.., &str, u32)`, `managesieve_script_get(.., &str)`, `managesieve_script_put(.., &str, &[u8])`, `managesieve_script_check(.., &[u8])`, `managesieve_script_activate(.., Option<&str>)`, `managesieve_script_delete(.., &str)`, `managesieve_script_rename(.., &str, &str)` and `managesieve_raw(.., &[u8])`; a caller passing `String::from("main")` or `script.to_vec()` passes `"main"` or `&script`.
 
 - **BREAKING**: Narrowed `UrlMissingHost` and `UrlUnsupportedScheme` of `session::ManagesieveSessionOpenError` to the scheme, host and port of the URL, as io-imap's are.
 
@@ -65,27 +57,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
   A wrapped error is returned by `source()` and no longer repeated in the message: `ManageSieve NOOP failed` no longer ends with its cause, `ManagesieveCommandSendError::Net` reads `ManageSieve command failed`, `ManagesieveSessionOpenError::Net` `ManageSieve session failed`, and `CancelFailed` names the mechanism's failure without its cause. An application prints the whole chain by walking `source()`.
 
-- **BREAKING**: Renamed `ManagesieveClientStdConnectOptions` to `ManagesieveClientConnectOptions`: it holds pimalaya-stream's `Tls` and `Proxy`, no blocking runtime.
-
-- **BREAKING**: Split the `client` module by concern, each item keeping one path.
-
-  `ManagesieveClientError` moved to `client::error`, `ManagesieveClientStd` to `client::std`, `ManagesieveClientConnectOptions` and `MANAGESIEVE_READ_TIMEOUT` to `client::connect`; the traits, `IO` and `HANDLE` stay in `client`. The re-exports `client::default_alpn` and `client::default_port` are gone (use `session::default_alpn` and `session::default_port`), and so are `ManagesieveClientStd::default_alpn` and `ManagesieveClientStd::default_port`.
+- **BREAKING**: Moved `ManagesieveClientError` to `client::error`. The re-exports `client::default_alpn` and `client::default_port` are gone (use `session::default_alpn` and `session::default_port`), and so are `ManagesieveClientStd::default_alpn` and `ManagesieveClientStd::default_port`.
 
 ### Added
 
-- Added the `connect` feature and `ManagesieveClientConnectOptions::prepare`, the part of a connect no runtime changes: it checks the network profile, the ALPN and the URL, draws the SCRAM nonce, and returns `ManagesieveClientConnect`, the settings of the host and the session coroutine to pump. It needs pimalaya-stream's `std`, not its `net`; `std` implies it.
-
-- **BREAKING**: Added `ManagesieveClientConnectOptions::read_timeout`, 60 s by default (`client::connect::MANAGESIEVE_READ_TIMEOUT`).
-
-  A read waiting on a silent server fails rather than blocking. It bounds the connect, through a proxy or not, the TLS handshake of the connect and of STARTTLS, and each write to a server that stops reading as well, as the read, connect and write timeouts of pimalaya-stream's `NetHost`, each socket operation having the whole timeout; the name resolution and a Unix-domain connect wait for ever. A caller building the options as a struct literal adds the field or `..Default::default()`.
-
 - **BREAKING**: Added `ManagesieveClientError::is_connection_lost` and `ManagesieveClientError::ConnectionLost`.
 
-  ManageSieve has no tags, so a command failing after its write (a network failure or a read deadline passed, the end of the stream, a line that does not parse, a response too large, an AUTHENTICATE cancellation not read whole) leaves the rest of its response to answer the next command: `ManagesieveClientStd` then refuses every command with `ConnectionLost` until a new client connects. An application implementing `ManagesieveClient::run` on its own host does the same with `is_connection_lost`.
-
-- **BREAKING**: Added `ManagesieveClientError::ProfileUnsupported(NetProfile)`: `ManagesieveClientStd::connect` refuses session options naming a network profile other than 0 before opening any socket, its host holding the TLS and proxy of its options as profile 0 only.
-
-- **BREAKING**: Added `ManagesieveClientError::AlpnConflict`, when the ALPN protocols of the TLS options and of the session options differ; the session asks those of the TLS options when it names none.
+  ManageSieve has no tags, so a command failing after its write (a network failure or a read deadline passed, the end of the stream, a line that does not parse, a response too large, an AUTHENTICATE cancellation not read whole) leaves the rest of its response to answer the next command: the session then refuses every command with `ConnectionLost`, the application closing the stream and opening a new session.
 
 - **BREAKING**: Added `ManagesieveAuthenticateError::CancelFailed`, carrying the mechanism's failure and why the cancellation failed, when the `"*"` was not written or its reply not read whole; such an exchange returned the mechanism's error alone.
 
@@ -103,11 +81,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 
 - Made a mechanism failing on the OK ending AUTHENTICATE lose the connection.
 
-  A SCRAM server signature that does not verify, or a final SASL response that is not base64, fails with `ManagesieveAuthenticateError::Unverified`: `is_connection_lost` is true and `ManagesieveClientStd` refuses every later command, where it ran them on a session the client had not verified.
+  A SCRAM server signature that does not verify, or a final SASL response that is not base64, fails with `ManagesieveAuthenticateError::Unverified`: `is_connection_lost` is true and the session refuses every later command, where it ran them on a session the client had not verified.
 
 - Made a BYE completion lose the connection, whichever command it answers.
 
-  `is_connection_lost` is true for the error carrying it and `ManagesieveClientStd` refuses every later command with `ConnectionLost`, where the next one failed on the end of the stream. The raw passthrough still returns a BYE in its response.
+  `is_connection_lost` is true for the error carrying it and the session refuses every later command with `ConnectionLost`, where the next one failed on the end of the stream. The raw passthrough still returns a BYE in its response.
 
 ## [0.6.0] - 2026-11-21
 

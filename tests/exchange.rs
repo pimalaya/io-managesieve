@@ -1,38 +1,33 @@
 //! # Whole exchanges
 //!
-//! Whole exchanges against a scripted server, over a real socket.
+//! Whole exchanges on a test catalogue, from the session opening on.
 //!
 //! The unit tests next to each coroutine feed it bytes directly, which
 //! proves the state machine and nothing about the layers around it.
-//! These drive the public client instead, so the framing, the command
-//! serialisers, the response parser and the pump all have to agree
-//! before a test passes. The server is scripted rather than
-//! conditional: it asserts the exact bytes it expects, so a change to
+//! These run the commands of `ManagesieveRun` instead, so the framing, the
+//! command serialisers, the response parser, the session and the catalogue
+//! all have to agree before a test passes. The server is scripted rather
+//! than conditional: it asserts the exact bytes it expects, so a change to
 //! what a command puts on the wire fails here rather than against
 //! somebody's mail server.
 
-#![cfg(feature = "std")]
+#![cfg(feature = "client")]
 
-use std::{
-    io::{Read, Write},
-    net::{SocketAddr, TcpListener},
-    thread::{self, JoinHandle},
-};
+mod scripted;
 
+use io_free::net::connect::NetEndpoint;
 use io_managesieve::{
-    client::{
-        ManagesieveClient, connect::ManagesieveClientConnectOptions, error::ManagesieveClientError,
-        std::ManagesieveClientStd,
-    },
+    client::{ManagesieveRun, ManagesieveSession, error::ManagesieveClientError},
     rfc5804::{
         authenticate::ManagesieveAuthenticateOptions,
         capability::ManagesieveCapabilities,
         response::{ManagesieveResponseCode, ManagesieveStatus},
     },
+    session::ManagesieveSessionTransport,
 };
 use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds, rfc4752::gssapi::SaslGssapiCreds};
-use pimalaya_stream::proxy::Proxy;
-use url::Url;
+
+use crate::scripted::Step;
 
 const GREETING: &[u8] = b"\"IMPLEMENTATION\" \"Fake ManageSieved\"\r\n\
                           \"SASL\" \"PLAIN\"\r\n\
@@ -44,11 +39,18 @@ const SCRIPT: &[u8] = b"require [\"fileinto\"];\n";
 
 const AUTH_PLAIN: &[u8] = b"AUTHENTICATE \"PLAIN\" \"AGFsaWNlAHNlY3JldA==\"\r\n";
 
+mod blocking {
+    io_free::app! {
+        net: crate::scripted::net;
+        random: crate::scripted::random;
+    }
+}
+
 /// A literal script name keeps whatever bytes it was stored with,
 /// newline included, which a quoted name could not carry.
 #[test]
 fn a_whole_script_lifecycle_runs_over_one_connection() {
-    let (mut client, capabilities, server) = serve(vec![
+    let (mut app, mut session, capabilities) = serve(vec![
         (AUTH_PLAIN.to_vec(), b"OK \"Logged in.\"\r\n".to_vec()),
         (b"HAVESPACE \"main\" 22\r\n".to_vec(), b"OK\r\n".to_vec()),
         (
@@ -96,39 +98,47 @@ fn a_whole_script_lifecycle_runs_over_one_connection() {
         ..Default::default()
     };
 
-    client.authenticate(plain(), opts).unwrap();
-    client.have_space("main", SCRIPT.len() as u32).unwrap();
+    app.managesieve_authenticate(&mut session, plain(), opts)
+        .unwrap();
+    app.managesieve_have_space(&mut session, "main", SCRIPT.len() as u32)
+        .unwrap();
 
-    let warnings = client.script_put("main", SCRIPT).unwrap();
+    let warnings = app
+        .managesieve_script_put(&mut session, "main", SCRIPT)
+        .unwrap();
     assert_eq!(warnings.unwrap(), "line 1: nothing is filed");
 
-    let scripts = client.script_list().unwrap();
+    let scripts = app.managesieve_script_list(&mut session).unwrap();
     assert_eq!(scripts.len(), 2);
     assert_eq!(scripts[0].name, "main");
     assert!(!scripts[0].active);
     assert_eq!(scripts[1].name, "summer\n");
     assert!(scripts[1].active);
 
-    assert_eq!(client.script_get("main").unwrap(), SCRIPT);
+    let script = app.managesieve_script_get(&mut session, "main");
+    assert_eq!(script.unwrap(), SCRIPT);
 
-    client.script_activate(Some("main")).unwrap();
-    client.script_activate(None).unwrap();
-    client.script_rename("main", "backup").unwrap();
-    client.script_delete("backup").unwrap();
+    app.managesieve_script_activate(&mut session, Some("main"))
+        .unwrap();
+    app.managesieve_script_activate(&mut session, None).unwrap();
+    app.managesieve_script_rename(&mut session, "main", "backup")
+        .unwrap();
+    app.managesieve_script_delete(&mut session, "backup")
+        .unwrap();
 
-    let tag = client.noop(Some("sync-1")).unwrap();
+    let tag = app.managesieve_noop(&mut session, Some("sync-1")).unwrap();
     assert_eq!(tag.unwrap(), "sync-1");
 
-    client.logout().unwrap();
+    app.managesieve_logout(&mut session).unwrap();
 
-    server.join().unwrap();
+    app.modules.net.done();
 }
 
 /// The raw passthrough hands a rejection back rather than raising it,
 /// since seeing the reply is what a caller asked for.
 #[test]
 fn a_rejection_carries_its_response_code_all_the_way_up() {
-    let (mut client, _, server) = serve(vec![
+    let (mut app, mut session, _) = serve(vec![
         (
             b"DELETESCRIPT \"main\"\r\n".to_vec(),
             b"NO (ACTIVE) \"You may not delete an active script\"\r\n".to_vec(),
@@ -143,23 +153,28 @@ fn a_rejection_carries_its_response_code_all_the_way_up() {
         ),
     ]);
 
-    let err = client.script_delete("main").unwrap_err();
+    let err = app
+        .managesieve_script_delete(&mut session, "main")
+        .unwrap_err();
     assert_eq!(
         err.to_string(),
         "ManageSieve DELETESCRIPT failed: NO (ACTIVE) You may not delete an active script"
     );
 
-    let err = client.script_check(b"InvalidSieveCommand\n").unwrap_err();
+    let checked = app.managesieve_script_check(&mut session, b"InvalidSieveCommand\n");
+    let err = checked.unwrap_err();
     assert!(err.to_string().contains("line 1: Syntax error"));
 
-    let response = client.raw(b"DELETESCRIPT \"main\"").unwrap();
+    let response = app
+        .managesieve_raw(&mut session, b"DELETESCRIPT \"main\"")
+        .unwrap();
     assert_eq!(response.completion.status, ManagesieveStatus::No);
     assert_eq!(
         response.completion.code,
         Some(ManagesieveResponseCode::Active)
     );
 
-    server.join().unwrap();
+    app.modules.net.done();
 }
 
 /// The exchange published in RFC 7677 section 3, base64 as ManageSieve
@@ -178,7 +193,7 @@ fn scram_runs_its_whole_exchange_and_verifies_the_server() {
     const CLIENT_FINAL: &str = "Yz1iaXdzLHI9ck9wck5HZndFYmVSV2diTkVrcU8laHZZRHBXVWEyUmFUQ0FmdXhGSWxqKWhObEYkazAscD1kSHpiWmFwV0lrNGpVaE4rVXRlOXl0YWc5empmTUhnc3FtbWl6N0FuZFZRPQ==";
     const SERVER_FINAL: &str = "dj02cnJpVFJCaTIzV3BSUi93dHVwK21NaFVaVW4vZEI1bkxUSlJzamw5NUc0PQ==";
 
-    let (mut client, _, server) = serve(vec![
+    let (mut app, mut session, _) = serve(vec![
         (
             format!("AUTHENTICATE \"SCRAM-SHA-256\" \"{CLIENT_FIRST}\"\r\n").into_bytes(),
             format!("\"{SERVER_FIRST}\"\r\n").into_bytes(),
@@ -201,9 +216,11 @@ fn scram_runs_its_whole_exchange_and_verifies_the_server() {
         ..Default::default()
     };
 
-    client.authenticate(Sasl::ScramSha256(creds), opts).unwrap();
+    let sasl = Sasl::ScramSha256(creds);
+    app.managesieve_authenticate(&mut session, sasl, opts)
+        .unwrap();
 
-    server.join().unwrap();
+    app.modules.net.done();
 }
 
 /// A success reply cannot stand in for a proof the server never gave,
@@ -217,7 +234,7 @@ fn scram_refuses_an_exchange_that_ended_before_it_verified_anything() {
 
     const CLIENT_FIRST: &str = "biwsbj11c2VyLHI9ck9wck5HZndFYmVSV2diTkVrcU8=";
 
-    let (mut client, _, server) = serve(vec![(
+    let (mut app, mut session, _) = serve(vec![(
         format!("AUTHENTICATE \"SCRAM-SHA-256\" \"{CLIENT_FIRST}\"\r\n").into_bytes(),
         b"OK \"Logged in.\"\r\n".to_vec(),
     )]);
@@ -234,8 +251,9 @@ fn scram_refuses_an_exchange_that_ended_before_it_verified_anything() {
         ..Default::default()
     };
 
-    let err = client
-        .authenticate(Sasl::ScramSha256(creds), opts)
+    let sasl = Sasl::ScramSha256(creds);
+    let err = app
+        .managesieve_authenticate(&mut session, sasl, opts)
         .unwrap_err();
 
     let mut level: Option<&dyn Error> = Some(&err);
@@ -248,19 +266,19 @@ fn scram_refuses_an_exchange_that_ended_before_it_verified_anything() {
 
     assert!(named, "{err:?}");
 
-    server.join().unwrap();
+    app.modules.net.done();
 }
 
 #[test]
 fn an_unsupported_mechanism_is_named_rather_than_skipped() {
-    let (mut client, _, server) = serve(Vec::new());
+    let (mut app, mut session, _) = serve(Vec::new());
 
     let creds = SaslGssapiCreds {
         token: b"token".to_vec(),
     };
 
-    let err = client
-        .authenticate(creds.into(), Default::default())
+    let err = app
+        .managesieve_authenticate(&mut session, creds.into(), Default::default())
         .unwrap_err();
 
     let ManagesieveClientError::Authenticate(err) = err else {
@@ -272,71 +290,71 @@ fn an_unsupported_mechanism_is_named_rather_than_skipped() {
         "ManageSieve AUTHENTICATE failed: GSSAPI mechanism is not supported by this crate"
     );
 
-    drop(client);
-    server.join().unwrap();
+    app.modules.net.done();
 }
 
-mod connect {
+#[cfg(feature = "url")]
+mod from_url {
     use io_managesieve::{
-        client::{connect::ManagesieveClientConnectOptions, std::ManagesieveClientStd},
-        session::{ManagesieveSessionOpenError, ManagesieveSessionOpenOptions},
+        client::{ManagesieveRun, error::ManagesieveClientError},
+        session::{
+            ManagesieveSessionOpenError, ManagesieveSessionOpenOptions, ManagesieveSessionTransport,
+        },
     };
     use io_sasl::mechanism::SaslMechanism;
-    use pimalaya_stream::proxy::Proxy;
     use url::Url;
 
-    use crate::{AUTH_PLAIN, plain, spawn};
+    use crate::{
+        AUTH_PLAIN, GREETING, blocking, plain,
+        scripted::{HANDLE, Step::*},
+        tcp,
+    };
 
     #[test]
     fn a_cleartext_session_opens_end_to_end_when_the_caller_allows_it() {
-        let (address, server) = spawn(vec![
-            (AUTH_PLAIN.to_vec(), b"OK \"Logged in.\"\r\n".to_vec()),
-            (
-                b"CAPABILITY\r\n".to_vec(),
-                b"\"OWNER\" \"alice@example.org\"\r\n\"SIEVE\" \"fileinto\"\r\nOK\r\n".to_vec(),
-            ),
+        let mut app = blocking::App::new(&());
+        app.modules.net.script([
+            Connect(tcp()),
+            Read(GREETING),
+            Write(AUTH_PLAIN),
+            Read(b"OK \"Logged in.\"\r\n"),
+            Write(b"CAPABILITY\r\n"),
+            Read(b"\"OWNER\" \"alice@example.org\"\r\n\"SIEVE\" \"fileinto\"\r\nOK\r\n"),
         ]);
 
-        let url = Url::parse(&format!("sieve://{address}")).unwrap();
+        let url = Url::parse("sieve://localhost").unwrap();
+        let transport = ManagesieveSessionTransport::from_url(&url).unwrap();
 
-        let opts = ManagesieveClientConnectOptions {
-            proxy: Proxy::None,
-            sasl: Some(plain()),
-            session: ManagesieveSessionOpenOptions {
-                allow_cleartext_auth: true,
-                ..Default::default()
-            },
+        let opts = ManagesieveSessionOpenOptions {
+            allow_cleartext_auth: true,
             ..Default::default()
         };
 
-        let (client, capabilities) = ManagesieveClientStd::connect(&url, opts).unwrap();
+        let opened = app.managesieve_session_open(&transport, Some(plain()), opts);
+        let (_, data) = opened.unwrap();
 
-        assert_eq!(capabilities.owner().unwrap(), "alice@example.org");
-
-        drop(client);
-        server.join().unwrap();
+        assert_eq!(data.capabilities.owner().unwrap(), "alice@example.org");
+        app.modules.net.done();
     }
 
     #[test]
     fn a_cleartext_session_refuses_to_send_the_password_by_default() {
-        let (address, server) = spawn(Vec::new());
-        let url = Url::parse(&format!("sieve://{address}")).unwrap();
-        let opts = ManagesieveClientConnectOptions {
-            proxy: Proxy::None,
-            sasl: Some(plain()),
-            ..Default::default()
-        };
+        let mut app = blocking::App::new(&());
+        app.modules
+            .net
+            .script([Connect(tcp()), Read(GREETING), Close(HANDLE)]);
 
-        let err = ManagesieveClientStd::connect(&url, opts).unwrap_err();
+        let url = Url::parse("sieve://localhost").unwrap();
+        let transport = ManagesieveSessionTransport::from_url(&url).unwrap();
+        let opened = app.managesieve_session_open(&transport, Some(plain()), Default::default());
 
         assert!(matches!(
-            err,
-            io_managesieve::client::error::ManagesieveClientError::SessionOpen(
+            opened,
+            Err(ManagesieveClientError::SessionOpen(
                 ManagesieveSessionOpenError::CleartextAuth(SaslMechanism::Plain)
-            )
+            ))
         ));
-
-        server.join().unwrap();
+        app.modules.net.done();
     }
 }
 
@@ -349,60 +367,41 @@ fn plain() -> Sasl {
     .into()
 }
 
-/// Starts a server answering `script` in order, and a client connected
-/// to it, with the capabilities the greeting advertised.
+fn tcp() -> NetEndpoint {
+    NetEndpoint::Tcp {
+        host: String::from("localhost"),
+        port: 4190,
+    }
+}
+
+/// A blocking catalogue on a session opened over a cleartext connection,
+/// the greeting read, with the capabilities it advertised; `script` is the
+/// exact bytes each command is expected to write, and the reply it reads.
 fn serve(
     script: Vec<(Vec<u8>, Vec<u8>)>,
 ) -> (
-    ManagesieveClientStd,
+    blocking::App<'static>,
+    ManagesieveSession,
     ManagesieveCapabilities,
-    JoinHandle<()>,
 ) {
-    let (address, server) = spawn(script);
-    let url = Url::parse(&format!("sieve://{address}")).unwrap();
-    let opts = ManagesieveClientConnectOptions {
-        proxy: Proxy::None,
-        ..Default::default()
+    let mut app = blocking::App::new(&());
+    app.modules
+        .net
+        .script([Step::Connect(tcp()), Step::Read(GREETING)]);
+
+    for (expected, reply) in script {
+        let expected = Step::Write(expected.leak());
+        let reply = Step::Read(reply.leak());
+        app.modules.net.script([expected, reply]);
+    }
+
+    let transport = ManagesieveSessionTransport::Tcp {
+        host: String::from("localhost"),
+        port: 4190,
     };
-    let (client, capabilities) = ManagesieveClientStd::connect(&url, opts).unwrap();
 
-    (client, capabilities, server)
-}
+    let opened = app.managesieve_session_open(&transport, None, Default::default());
+    let (session, data) = opened.unwrap();
 
-/// Starts a server answering `script` in order.
-///
-/// Each entry is the exact bytes the client is expected to send and the
-/// reply to send back, so the server needs no grammar of its own: it
-/// reads that many bytes and asserts they match.
-fn spawn(script: Vec<(Vec<u8>, Vec<u8>)>) -> (SocketAddr, JoinHandle<()>) {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let address = listener.local_addr().unwrap();
-
-    let server = thread::spawn(move || {
-        let Ok((mut stream, _)) = listener.accept() else {
-            return;
-        };
-
-        stream.write_all(GREETING).unwrap();
-
-        for (expected, reply) in script {
-            let mut request = vec![0; expected.len()];
-
-            if stream.read_exact(&mut request).is_err() {
-                panic!(
-                    "client closed before sending {}",
-                    String::from_utf8_lossy(&expected)
-                );
-            }
-
-            assert_eq!(
-                String::from_utf8_lossy(&request),
-                String::from_utf8_lossy(&expected)
-            );
-
-            stream.write_all(&reply).unwrap();
-        }
-    });
-
-    (address, server)
+    (app, session, data.capabilities)
 }

@@ -27,7 +27,7 @@
 //! use io_free::{
 //!     buffer::ReadBuffer,
 //!     io::Io,
-//!     net::{Handle, NetOutput, NetYield},
+//!     net::{Handle, NetOutput, NetReadParams, NetWriteParams, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
 //! use io_managesieve::{
@@ -49,12 +49,12 @@
 //!             request,
 //!             mut answer,
 //!         } => match request {
-//!             ManagesieveYield::Net(NetYield::Write((_, bytes))) => {
+//!             ManagesieveYield::Net(NetYield::Write(NetWriteParams { bytes, .. })) => {
 //!                 stream.write_all(&bytes).unwrap();
 //!                 let written = NetOutput::Write(Ok(()));
 //!                 answer.reply(ManagesieveOutput::Net(written));
 //!             }
-//!             ManagesieveYield::Net(NetYield::Read((handle, _))) => {
+//!             ManagesieveYield::Net(NetYield::Read(NetReadParams { handle, .. })) => {
 //!                 let spare = answer.spare(handle).unwrap();
 //!                 let n = stream.read(spare).unwrap();
 //!                 answer.filled(handle, n);

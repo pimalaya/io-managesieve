@@ -6,23 +6,17 @@
 //! The core itself (requests, vocabularies, driver, pump, buffers,
 //! layers) lives in [io-free](io_free). Every coroutine of this crate is
 //! an `async fn` bounded by [`ManagesieveIo`] or [`ManagesieveSessionIo`],
-//! so it runs over any vocabulary holding the requests it asks:
-//! [`Managesieve`] for a host speaking ManageSieve only, or an
-//! application's own vocabulary declared with
-//! [`vocab!`](io_free::vocab!) and holding the network requests.
+//! so it runs over any vocabulary holding the requests it asks: an
+//! application's catalogue declared with `app!`, as the extension traits
+//! of [`client`](crate::client) run them, or [`Managesieve`] for a host
+//! pumping the coroutines by hand.
 //!
 //! ManageSieve has no command tags, so the coroutines ask nothing but
 //! bytes, and a connection and its TLS upgrade for the session.
-//! [`Managesieve`] embeds io-free's whole network group, which
-//! pimalaya-stream's `NetHost::answer` answers in one arm. Each
-//! vocabulary they run over compiles a copy of them, in the crate picking
-//! it: a binary driving ManageSieve over [`Managesieve`] (as the blocking
-//! client does) and over a vocabulary of its own keeps the session on
-//! [`Managesieve`], inside a layer forwarding every request into its own
-//! vocabulary.
+//! [`Managesieve`] embeds io-free's whole network group.
 
 use io_free::{
-    net::{NetConnect, NetRead, NetTlsUpgrade, NetWrite},
+    net::{NetRead, NetWrite, connect::NetConnect, tls::NetTlsUpgrade},
     vocab,
     vocab::Yields,
 };
