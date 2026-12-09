@@ -359,7 +359,7 @@ fn a_refused_opening_closes_its_stream() {
 }
 
 /// SCRAM credentials with an empty nonce get one from the catalogue's
-/// random module, base64 encoded, before the connection opens.
+/// random module, base64 encoded, before AUTHENTICATE is written.
 #[cfg(feature = "scram")]
 #[test]
 fn a_scram_opening_draws_its_nonce_from_the_random_module() {
@@ -394,14 +394,59 @@ fn a_scram_opening_draws_its_nonce_from_the_random_module() {
     app.modules.net.done();
 }
 
-/// A random module failing fails the opening before any connection.
+/// The same, run by `managesieve_authenticate` on a session opened
+/// without credentials.
 #[cfg(feature = "scram")]
 #[test]
-fn a_random_module_failing_opens_no_connection() {
+fn authenticate_draws_an_empty_scram_nonce_from_the_random_module() {
+    use base64::{Engine, engine::general_purpose::STANDARD as base64};
+    use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
+
+    let client_first = base64.encode("n,,n=user,r=AAECAwQFBgcICQoLDA0ODxAR");
+    let auth = format!("AUTHENTICATE \"SCRAM-SHA-256\" \"{client_first}\"\r\n");
+
+    let mut app = blocking::App::new(&());
+    app.modules.net.script([
+        Connect(tcp()),
+        Read(b"\"SASL\" \"SCRAM-SHA-256\"\r\nOK\r\n"),
+        Write(auth.leak().as_bytes()),
+        Read(b"NO \"denied\"\r\n"),
+    ]);
+
+    let opened = app.managesieve_session_open(&localhost(), None, Default::default());
+    let (mut session, _) = opened.unwrap();
+
+    let creds = SaslScramCreds {
+        username: String::from("user"),
+        password: String::from("pencil").into(),
+        nonce: Vec::new(),
+        channel_binding: SaslGs2ChannelBinding::Unsupported,
+    };
+    let opts = ManagesieveAuthenticateOptions {
+        initial_response: true,
+        ..Default::default()
+    };
+    let authenticated = app.managesieve_authenticate(&mut session, Sasl::ScramSha256(creds), opts);
+
+    assert!(authenticated.is_err(), "{authenticated:?}");
+    assert_eq!(app.modules.random.asked, [18]);
+    app.modules.net.done();
+}
+
+/// A random module failing fails the SCRAM exchange before AUTHENTICATE
+/// is written: the opening fails and closes its stream.
+#[cfg(feature = "scram")]
+#[test]
+fn a_random_module_failing_writes_no_authenticate() {
     use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
 
     let mut app = blocking::App::new(&());
     app.modules.random.unavailable = true;
+    app.modules.net.script([
+        Connect(tcp()),
+        Read(b"\"SASL\" \"SCRAM-SHA-256\"\r\nOK\r\n"),
+        Close(HANDLE),
+    ]);
 
     let creds = SaslScramCreds {
         username: String::from("user"),
@@ -417,11 +462,16 @@ fn a_random_module_failing_opens_no_connection() {
     assert!(
         matches!(
             err,
-            ManagesieveClientError::Random(RandomError::Unavailable)
+            ManagesieveClientError::SessionOpen(ManagesieveSessionOpenError::Authenticate(
+                ManagesieveAuthenticateError::Random(RandomError::Unavailable)
+            ))
         ),
         "{err:?}"
     );
-    assert_eq!(err.to_string(), "ManageSieve SCRAM client nonce failed");
+    assert_eq!(
+        err.to_string(),
+        "ManageSieve AUTHENTICATE failed: client nonce not drawn"
+    );
     assert!(!err.is_connection_lost(), "{err:?}");
     app.modules.net.done();
 }
@@ -623,7 +673,9 @@ fn the_connection_is_lost_out_of_step_or_closed_only() {
         ManagesieveClientError::from(ManagesieveSessionOpenError::CleartextAuth(
             SaslMechanism::Plain,
         )),
-        ManagesieveClientError::from(RandomError::Unavailable),
+        ManagesieveClientError::from(ManagesieveAuthenticateError::Random(
+            RandomError::Unavailable,
+        )),
     ] {
         assert!(!err.is_connection_lost(), "{err:?}");
     }

@@ -13,7 +13,7 @@ status: current
 The features SHALL follow the family layering (GUIDELINES.md cargo-006). `client`, on by default, SHALL gate the client side of the protocol: `coroutine`, `send`, `session`, every command module of `rfc5804` but `response`, and the extension traits of `client` with their session and error, with the deps only they need (`base64`, `io-free`, `io-sasl` and its client side, `log`, `secrecy`). Without it only the response vocabulary SHALL compile: `rfc5804::response` and the lexer it reads with. `url` SHALL add the session's URL reading. No feature SHALL select a TLS provider, nor build a host.
 
 ### Requirement: SASL features
-`scram`, on by default, SHALL imply `client`, pull the crypto crates the exchange needs and no randomness, the coroutines taking the client nonce with the credentials and the extension traits drawing a missing one from the catalogue. It SHALL enable both io-sasl SCRAM features: RFC 5804 section 2.1 tells client implementations to implement SCRAM-SHA-1, so a default build carrying only the SHA-2 profiles would not conform.
+`scram`, on by default, SHALL imply `client`, pull the crypto crates the exchange needs and no randomness, the AUTHENTICATE coroutine asking its host the random bytes of a nonce left empty. It SHALL enable both io-sasl SCRAM features: RFC 5804 section 2.1 tells client implementations to implement SCRAM-SHA-1, so a default build carrying only the SHA-2 profiles would not conform.
 
 `cram-md5` SHALL imply `client` and stay off, a weak mechanism reaching a build only by request. The io-sasl dependency SHALL name no preparation feature: io-sasl prepares the credentials of PLAIN and SCRAM in every build, which is what RFC 5804 section 2.1 requires of a client.
 

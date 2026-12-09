@@ -130,7 +130,7 @@ use core::{error::Error, fmt};
 use alloc::{boxed::Box, vec::Vec};
 
 use base64::{Engine, engine::general_purpose::STANDARD as base64};
-use io_free::{io::Io, net::Handle};
+use io_free::{io::Io, net::Handle, random::RandomError};
 #[cfg(feature = "cram-md5")]
 use io_sasl::rfc2195::cram_md5::{SaslCramMd5, SaslCramMd5Error};
 use io_sasl::{
@@ -153,7 +153,7 @@ use log::debug;
 use secrecy::{ExposeSecret, SecretBox};
 
 use crate::{
-    coroutine::ManagesieveIo,
+    coroutine::{ManagesieveAuthenticateIo, ManagesieveIo},
     rfc5804::{
         capability::{ManagesieveCapabilities, managesieve_capability_get},
         response::{
@@ -167,6 +167,10 @@ use crate::{
     },
     utils::string,
 };
+
+/// The random bytes a SCRAM client nonce left empty is drawn from: 144
+/// bits, 24 characters once in base64.
+const NONCE_LEN: usize = 18;
 
 /// Failure causes during the ManageSieve AUTHENTICATE exchange.
 #[derive(Debug)]
@@ -233,6 +237,9 @@ pub enum ManagesieveAuthenticateError {
     ParseResponse(ManagesieveResponseParseError),
     /// The underlying exchange failed.
     Send(ManagesieveCommandSendError),
+    /// The SCRAM client nonce left empty could not be drawn: the host's
+    /// random bytes failed, before anything was written.
+    Random(RandomError),
 }
 
 impl fmt::Display for ManagesieveAuthenticateError {
@@ -262,6 +269,9 @@ impl fmt::Display for ManagesieveAuthenticateError {
                 f.write_str("ManageSieve AUTHENTICATE failed: invalid base64 in server challenge")
             }
             Self::Capability(err) => fmt::Display::fmt(err, f),
+            Self::Random(_) => {
+                f.write_str("ManageSieve AUTHENTICATE failed: client nonce not drawn")
+            }
             Self::Anonymous(_)
             | Self::External(_)
             | Self::Login(_)
@@ -296,8 +306,15 @@ impl Error for ManagesieveAuthenticateError {
             Self::Capability(err) => err.source(),
             Self::ParseResponse(err) => Some(err),
             Self::Send(err) => Some(err),
+            Self::Random(err) => Some(err),
             _ => None,
         }
+    }
+}
+
+impl From<RandomError> for ManagesieveAuthenticateError {
+    fn from(err: RandomError) -> Self {
+        Self::Random(err)
     }
 }
 
@@ -466,9 +483,11 @@ impl ManagesieveAuthenticateOptions {
 /// Runs the AUTHENTICATE exchange of the mechanism `sasl` describes.
 ///
 /// Anything converting into a [`Sasl`] is accepted, so a caller passes
-/// the per-mechanism credential struct directly. A SCRAM exchange draws
-/// nothing here: its client nonce travels with the credentials, so this
-/// coroutine stays free of randomness.
+/// the per-mechanism credential struct directly. SCRAM credentials carry
+/// their client nonce, which RFC 5802 wants unpredictable: one left empty
+/// is drawn before anything is written, 18 random bytes asked of the host
+/// in base64, a failure being [`ManagesieveAuthenticateError::Random`].
+/// One given is sent untouched.
 ///
 /// The exchange reads a logical line at a time, answering each challenge
 /// before the response is over. The lines read before the command or a
@@ -484,14 +503,22 @@ impl ManagesieveAuthenticateOptions {
 /// [`ManagesieveAuthenticateError::Unverified`]. Returns the capabilities
 /// read back when `opts.ensure_capabilities` asked for them, an empty set
 /// otherwise.
-pub async fn managesieve_authenticate<V: ManagesieveIo>(
+pub async fn managesieve_authenticate<V: ManagesieveAuthenticateIo>(
     io: Io<V>,
     handle: Handle,
     sasl: impl Into<Sasl>,
     opts: ManagesieveAuthenticateOptions,
 ) -> Result<ManagesieveCapabilities, ManagesieveAuthenticateError> {
+    let mut sasl = sasl.into();
+
+    if let Some(nonce) = scram_nonce_empty(&mut sasl) {
+        debug!("draw scram client nonce");
+        let random = io.random_bytes(NONCE_LEN).await?;
+        *nonce = base64.encode(random).into_bytes();
+    }
+
     debug!("start mechanism");
-    let mut mechanism = Box::new(opts.mechanism(sasl.into())?);
+    let mut mechanism = Box::new(opts.mechanism(sasl)?);
     let name = mechanism.mechanism();
     let payload = mechanism.resume(SaslArg::None)?.map(SecretBox::from);
 
@@ -601,6 +628,19 @@ pub async fn managesieve_authenticate<V: ManagesieveIo>(
 /// tells servers to reject.
 fn inlines(mechanism: SaslMechanism) -> bool {
     mechanism != SaslMechanism::Login
+}
+
+/// The nonce of SCRAM credentials left empty, to draw.
+fn scram_nonce_empty(sasl: &mut Sasl) -> Option<&mut Vec<u8>> {
+    match sasl {
+        #[cfg(feature = "scram")]
+        Sasl::ScramSha1(creds) | Sasl::ScramSha256(creds) | Sasl::ScramSha512(creds)
+            if creds.nonce.is_empty() =>
+        {
+            Some(&mut creds.nonce)
+        }
+        _ => None,
+    }
 }
 
 /// Writes `bytes`, a failure of the host being one of the exchange.

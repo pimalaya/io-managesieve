@@ -87,10 +87,10 @@
 //! authenticated session: the connection, the greeting, the optional
 //! STARTTLS upgrade with a second capability read over TLS, and the SASL
 //! exchange. It asks transport requests (connect this socket, upgrade
-//! that one) alongside the usual reads and writes, so a catalogue on any
-//! runtime answers them with its own sockets and inherits the ordering.
-//! [`client::ManagesieveRun::managesieve_session_open`] runs it, drawing
-//! a SCRAM client nonce from the catalogue's random module first.
+//! that one) alongside the usual reads and writes, and random bytes for
+//! a SCRAM client nonce left empty, so a catalogue on any runtime answers
+//! them with its own sockets and random source and inherits the
+//! ordering. [`client::ManagesieveRun::managesieve_session_open`] runs it.
 //!
 //! By default the session refuses to send a password or a bearer token
 //! over a cleartext connection, which is the configuration RFC 5804

@@ -8,7 +8,8 @@
 //! The crate ships no client: an application declares its catalogue with
 //! `app!`, a net and a random module among its modules, opens a session and
 //! calls the commands on it. The net module owns the TLS settings, the proxy
-//! and the deadlines; the random module draws the SCRAM client nonce.
+//! and the deadlines; the random module gives the bytes of a SCRAM client
+//! nonce left empty, which the AUTHENTICATE coroutine asks.
 //!
 //! ```rust,ignore
 //! use io_managesieve::{
@@ -85,9 +86,7 @@ use core::future::Future;
 
 use alloc::{string::String, vec::Vec};
 
-use base64::{Engine, engine::general_purpose::STANDARD as base64};
 use io_free::{
-    io::Io,
     net::{Handle, NetIo},
     random::RandomIo,
 };
@@ -107,12 +106,9 @@ use crate::{
     },
 };
 
-/// The random bytes a SCRAM client nonce is drawn from: 144 bits, 24
-/// characters once encoded.
-const NONCE_LEN: usize = 18;
-
 /// What the ManageSieve commands ask: the network requests, and random
-/// bytes for the SCRAM client nonce.
+/// bytes for a SCRAM client nonce left empty, which the AUTHENTICATE
+/// coroutine draws.
 pub trait ManagesieveRunIo: NetIo + RandomIo {}
 
 impl<V: NetIo + RandomIo> ManagesieveRunIo for V {}
@@ -197,22 +193,16 @@ io_free::run_traits! {
     /// greeting, upgrades with STARTTLS and authenticates with `sasl` as
     /// [`managesieve_session_start`] does.
     ///
-    /// SCRAM credentials carrying an empty nonce are given one drawn from
-    /// the catalogue's random module, an empty nonce being none at all as
-    /// far as RFC 5802 is concerned. A failure after the connection closes
-    /// its stream.
+    /// SCRAM credentials carrying an empty nonce get one drawn from the
+    /// catalogue's random module before AUTHENTICATE is written, an empty
+    /// nonce being none at all as far as RFC 5802 is concerned; a nonce
+    /// given is kept. A failure after the connection closes its stream.
     fn managesieve_session_open(
         transport: &ManagesieveSessionTransport,
         sasl: Option<Sasl>,
         opts: ManagesieveSessionOpenOptions,
     ) -> Result<(ManagesieveSession, ManagesieveSessionOpenData), ManagesieveClientError> {
         async move {
-            let mut sasl = sasl;
-
-            if let Some(nonce) = sasl.as_mut().and_then(scram_nonce_empty) {
-                *nonce = scram_nonce(io).await?;
-            }
-
             let handle = managesieve_session_connect(io, transport, &opts).await?;
 
             let mut session = ManagesieveSession {
@@ -277,7 +267,8 @@ io_free::run_traits! {
     ///
     /// Returns the capabilities read back afterwards when
     /// `opts.ensure_capabilities` asked for them, and an empty set
-    /// otherwise. SCRAM credentials carry their client nonce here.
+    /// otherwise. SCRAM credentials with an empty client nonce get one from
+    /// the catalogue's random module first.
     fn managesieve_authenticate(
         session: &mut ManagesieveSession,
         sasl: Sasl,
@@ -426,25 +417,5 @@ io_free::run_traits! {
             let handle = session.handle;
             session.guard(managesieve_raw(io, handle, command))
         }
-    }
-}
-
-/// Draws a SCRAM client nonce from [`NONCE_LEN`] random bytes, base64
-/// encoded: printable ASCII without commas, as RFC 5802 asks.
-async fn scram_nonce<V: RandomIo>(io: Io<V>) -> Result<Vec<u8>, ManagesieveClientError> {
-    let bytes = io.random_bytes(NONCE_LEN).await?;
-    Ok(base64.encode(bytes).into_bytes())
-}
-
-/// The nonce of SCRAM credentials left empty, to draw.
-fn scram_nonce_empty(sasl: &mut Sasl) -> Option<&mut Vec<u8>> {
-    match sasl {
-        #[cfg(feature = "scram")]
-        Sasl::ScramSha1(creds) | Sasl::ScramSha256(creds) | Sasl::ScramSha512(creds)
-            if creds.nonce.is_empty() =>
-        {
-            Some(&mut creds.nonce)
-        }
-        _ => None,
     }
 }

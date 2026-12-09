@@ -5,18 +5,21 @@
 //!
 //! The core itself (requests, vocabularies, driver, pump, buffers,
 //! layers) lives in [io-free](io_free). Every coroutine of this crate is
-//! an `async fn` bounded by [`ManagesieveIo`] or [`ManagesieveSessionIo`],
-//! so it runs over any vocabulary holding the requests it asks: an
-//! application's catalogue declared with `app!`, as the extension traits
-//! of [`client`](crate::client) run them, or [`Managesieve`] for a host
+//! an `async fn` bounded by [`ManagesieveIo`],
+//! [`ManagesieveAuthenticateIo`] or [`ManagesieveSessionIo`], so it runs
+//! over any vocabulary holding the requests it asks: an application's
+//! catalogue declared with `app!`, as the extension traits of
+//! [`client`](crate::client) run them, or [`Managesieve`] for a host
 //! pumping the coroutines by hand.
 //!
-//! ManageSieve has no command tags, so the coroutines ask nothing but
-//! bytes, and a connection and its TLS upgrade for the session.
-//! [`Managesieve`] embeds io-free's whole network group.
+//! ManageSieve has no command tags, so the coroutines ask bytes, a
+//! connection and its TLS upgrade for the session, and random bytes for
+//! a SCRAM client nonce left empty. [`Managesieve`] embeds io-free's whole
+//! network group and io-free's [`RandomBytes`].
 
 use io_free::{
     net::{NetRead, NetWrite, connect::NetConnect, tls::NetTlsUpgrade},
+    random::{RandomBytes, RandomIo},
     vocab,
     vocab::Yields,
 };
@@ -26,14 +29,27 @@ pub trait ManagesieveIo: Yields<NetRead> + Yields<NetWrite> {}
 
 impl<V: Yields<NetRead> + Yields<NetWrite>> ManagesieveIo for V {}
 
-/// What opening a ManageSieve session asks: a command's, plus the
-/// connection and its TLS upgrade.
-pub trait ManagesieveSessionIo: ManagesieveIo + Yields<NetConnect> + Yields<NetTlsUpgrade> {}
+/// What authenticating asks: a command's, plus random bytes for a SCRAM
+/// client nonce left empty, whatever the features.
+pub trait ManagesieveAuthenticateIo: ManagesieveIo + RandomIo {}
 
-impl<V: ManagesieveIo + Yields<NetConnect> + Yields<NetTlsUpgrade>> ManagesieveSessionIo for V {}
+impl<V: ManagesieveIo + RandomIo> ManagesieveAuthenticateIo for V {}
+
+/// What opening a ManageSieve session asks: authenticating's, plus the
+/// connection and its TLS upgrade.
+pub trait ManagesieveSessionIo:
+    ManagesieveAuthenticateIo + Yields<NetConnect> + Yields<NetTlsUpgrade>
+{
+}
+
+impl<V> ManagesieveSessionIo for V where
+    V: ManagesieveAuthenticateIo + Yields<NetConnect> + Yields<NetTlsUpgrade>
+{
+}
 
 vocab! {
     Managesieve, ManagesieveYield, ManagesieveOutput {
         Net(group io_free::net_group),
+        Random(RandomBytes),
     }
 }

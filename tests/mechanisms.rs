@@ -597,6 +597,39 @@ mod authenticate {
         ));
     }
 
+    /// Each SCRAM profile given an empty client nonce draws one from the
+    /// host's random bytes before anything is written: 18 of them in
+    /// base64, which the client-first-message carries.
+    #[cfg(feature = "scram")]
+    #[test]
+    fn an_empty_scram_nonce_is_drawn_from_the_host() {
+        use base64::{Engine, engine::general_purpose::STANDARD as base64};
+        use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
+
+        let creds = || SaslScramCreds {
+            username: String::from("user"),
+            password: SecretString::from("pencil"),
+            nonce: Vec::new(),
+            channel_binding: SaslGs2ChannelBinding::Unsupported,
+        };
+        let client_first = base64.encode("n,,n=user,r=AAECAwQFBgcICQoLDA0ODxAR");
+
+        for (sasl, name) in [
+            (Sasl::ScramSha1(creds()), "SCRAM-SHA-1"),
+            (Sasl::ScramSha256(creds()), "SCRAM-SHA-256"),
+            (Sasl::ScramSha512(creds()), "SCRAM-SHA-512"),
+        ] {
+            let command = format!("AUTHENTICATE \"{name}\" \"{client_first}\"\r\n");
+            let steps = [Write(command.as_bytes()), Read(b"NO \"denied\"\r\n")];
+            let err = script(auth(sasl, inline()), &steps).unwrap_err();
+
+            assert!(
+                matches!(err, ManagesieveAuthenticateError::Rejected(_)),
+                "{name}: {err:?}"
+            );
+        }
+    }
+
     /// A line read before the command was written answers no challenge:
     /// the exchange reads the server's answer to its own command.
     #[test]

@@ -85,6 +85,9 @@
 //!             ManagesieveYield::Net(NetYield::Write(_)) => {
 //!                 todo!("write the bytes")
 //!             }
+//!             ManagesieveYield::Random(_) => {
+//!                 todo!("draw the bytes of a SCRAM nonce left empty")
+//!             }
 //!             ManagesieveYield::Net(_) => {
 //!                 unreachable!("the session asks nothing else")
 //!             }

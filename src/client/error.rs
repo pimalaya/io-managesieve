@@ -5,7 +5,7 @@
 
 use core::{error::Error, fmt};
 
-use io_free::{net::NetError, random::RandomError};
+use io_free::net::NetError;
 
 use crate::{
     rfc5804::{
@@ -38,9 +38,6 @@ pub enum ManagesieveClientError {
     Raw(ManagesieveRawError),
     /// The session-opening coroutine failed.
     SessionOpen(ManagesieveSessionOpenError),
-    /// The SCRAM client nonce could not be drawn: the catalogue's random
-    /// module failed, before any connection.
-    Random(RandomError),
     /// An earlier command lost the connection (see
     /// [`is_connection_lost`](Self::is_connection_lost)), so this one
     /// was refused unwritten: what is left of a response on the stream
@@ -133,7 +130,8 @@ impl ManagesieveClientError {
                 | Auth::Login(_)
                 | Auth::Plain(_)
                 | Auth::Oauthbearer(_)
-                | Auth::Xoauth2(_) => false,
+                | Auth::Xoauth2(_)
+                | Auth::Random(_) => false,
                 Auth::Capability(err) => match &err.failure {
                     ManagesieveCommandFailure::Send(_) => true,
                     ManagesieveCommandFailure::Rejected(_) => false,
@@ -149,8 +147,7 @@ impl ManagesieveClientError {
                 | Session::StartTlsOverUnix
                 | Session::StartTlsUnsupported
                 | Session::CleartextAuth(_),
-            )
-            | Self::Random(_) => false,
+            ) => false,
             #[cfg(feature = "url")]
             Self::SessionOpen(Session::UrlMissingHost(_) | Session::UrlUnsupportedScheme(..)) => {
                 false
@@ -185,7 +182,6 @@ impl ManagesieveClientError {
             | Self::ScriptGet(_)
             | Self::Raw(_)
             | Self::SessionOpen(_)
-            | Self::Random(_)
             | Self::ConnectionLost => None,
         }
     }
@@ -201,7 +197,6 @@ impl fmt::Display for ManagesieveClientError {
             Self::ScriptGet(err) => fmt::Display::fmt(err, f),
             Self::Raw(err) => fmt::Display::fmt(err, f),
             Self::SessionOpen(err) => fmt::Display::fmt(err, f),
-            Self::Random(_) => f.write_str("ManageSieve SCRAM client nonce failed"),
             Self::ConnectionLost => {
                 f.write_str("ManageSieve connection lost: reconnect before sending a command")
             }
@@ -219,7 +214,6 @@ impl Error for ManagesieveClientError {
             Self::ScriptGet(err) => err.source(),
             Self::Raw(err) => err.source(),
             Self::SessionOpen(err) => err.source(),
-            Self::Random(err) => Some(err),
             Self::ConnectionLost => None,
         }
     }
@@ -264,11 +258,5 @@ impl From<ManagesieveRawError> for ManagesieveClientError {
 impl From<ManagesieveSessionOpenError> for ManagesieveClientError {
     fn from(err: ManagesieveSessionOpenError) -> Self {
         Self::SessionOpen(err)
-    }
-}
-
-impl From<RandomError> for ManagesieveClientError {
-    fn from(err: RandomError) -> Self {
-        Self::Random(err)
     }
 }

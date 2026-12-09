@@ -32,6 +32,14 @@ A failure of any of the three (data that is not base64, a mechanism refusing the
 - WHEN the exchange ends
 - THEN it fails with `Unverified` holding the mechanism's `ServerSignatureMismatch`, and nothing is written after the client's final message
 
+### Requirement: A SCRAM client nonce left empty is drawn
+`managesieve_authenticate` SHALL draw the client nonce of SCRAM credentials left empty (SCRAM-SHA-1, SCRAM-SHA-256 and SCRAM-SHA-512) before anything is written: 18 bytes asked of the host with io-free's `RandomBytes`, in standard base64 (24 characters), whoever runs it (the session opening, the commands, a host pumping it by hand). A host failing to give them SHALL fail the exchange with `ManagesieveAuthenticateError::Random`, nothing written, the connection kept. A nonce given SHALL be sent untouched. An empty nonce SHALL never reach the wire, and SHALL never be refused.
+
+#### Scenario: Each SCRAM profile with no nonce
+- GIVEN a host answering random bytes 0, 1, 2 and so on
+- WHEN the coroutine runs SCRAM-SHA-1, SCRAM-SHA-256 or SCRAM-SHA-512 credentials whose nonce is empty
+- THEN its client-first-message carries `r=AAECAwQFBgcICQoLDA0ODxAR`
+
 ### Requirement: SCRAM iteration bounds
 With the `scram` feature, `ManagesieveAuthenticateOptions::scram` SHALL carry an io-sasl `SaslScramOptions` to every SCRAM profile, and `ManagesieveSessionOpenOptions::scram` SHALL hand its own to the exchange the session runs. Their default SHALL be io-sasl's. A server announcing an iteration count outside those bounds SHALL fail the exchange with the mechanism's error, through the cancellation below, before any key is derived.
 

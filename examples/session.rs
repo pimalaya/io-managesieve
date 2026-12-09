@@ -8,7 +8,7 @@
 //! Run with:
 //! `URL=sieves://mail.example.org LOGIN=alice PASSWORD=secret cargo run --example session --features url`
 
-use std::{env, error::Error, time::Duration};
+use std::{env, error::Error, sync::Arc, time::Duration};
 
 use io_free::{app::READ_CAPACITY, buffer::ReadBuffers};
 use io_free_hosts::net::view::NetView;
@@ -24,6 +24,16 @@ io_free::app! {
     net: io_free_hosts::net::std;
     env: io_free_hosts::env::std;
     random: io_free_hosts::random;
+}
+
+/// The application's configuration: the net view alone, shared with the
+/// net module.
+struct Config(Arc<NetView>);
+
+impl AsRef<Arc<NetView>> for Config {
+    fn as_ref(&self) -> &Arc<NetView> {
+        &self.0
+    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -52,7 +62,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         ..Default::default()
     };
 
-    let mut app = App::new(&view);
+    let mut app = App::new(&Config(Arc::new(view)));
     app.buffers = ReadBuffers::new(READ_CAPACITY, 2 * MAX_RESPONSE);
 
     let sasl = Some(creds.into());

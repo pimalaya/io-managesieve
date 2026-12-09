@@ -28,7 +28,7 @@ use io_free::{
     pump::{Answer, Pump, PumpState},
     vocab::Yields,
 };
-use io_managesieve::coroutine::{Managesieve, ManagesieveYield};
+use io_managesieve::coroutine::{Managesieve, ManagesieveOutput, ManagesieveYield};
 
 /// The handle every scripted connection gets.
 pub const HANDLE: Handle = Handle(0);
@@ -222,6 +222,13 @@ impl<'a> Scripted<'a> {
                     request: ManagesieveYield::Net(ask),
                     answer,
                 } => script.answer(ask, answer),
+                PumpState::Yielded {
+                    request: ManagesieveYield::Random(len),
+                    answer,
+                } => {
+                    let bytes = (0..len).map(|n| n as u8).collect();
+                    answer.reply(ManagesieveOutput::Random(Ok(bytes)));
+                }
                 PumpState::Complete(output) => break output,
             }
         }
