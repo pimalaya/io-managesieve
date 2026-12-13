@@ -4,9 +4,10 @@
 
 //! # io-managesieve
 //!
-//! I/O-free ManageSieve client coroutines on [io-free](io_free): every
-//! network exchange is a plain `async fn` asking its host for reads and
-//! writes instead of performing I/O itself. An application runs them on
+//! I/O-free ManageSieve client coroutines on [io-free](io_free) and the
+//! requests of [io-net](io_net): every network exchange is a plain
+//! `async fn` asking its host for reads and writes instead of performing
+//! I/O itself. An application runs them on
 //! the catalogue it declares with io-free's `app!`, through the extension
 //! traits of [`client`].
 //!
@@ -21,11 +22,11 @@
 //!
 //! The response vocabulary ([`rfc5804::response`]) is always compiled.
 //! `client`, on by default, adds the coroutines, the session, the command
-//! modules and the extension traits, with base64, io-free, io-sasl, log
-//! and secrecy; `scram`, on by default, and `cram-md5` add their SASL
-//! mechanisms to it, and `url` the session's URL reading. The crate ships
-//! no client building its own host: the TLS provider, the proxy and the
-//! deadlines are the catalogue's net module's.
+//! modules and the extension traits, with base64, io-free, io-net,
+//! io-random, io-sasl, log and secrecy; `scram`, on by default, and
+//! `cram-md5` add their SASL mechanisms to it, and `url` the session's URL
+//! reading. The crate ships no client building its own host: the TLS
+//! provider, the proxy and the deadlines are the catalogue's net module's.
 //!
 //! ## The coroutine contract
 //!

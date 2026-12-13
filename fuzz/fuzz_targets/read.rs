@@ -27,9 +27,8 @@ use std::{
 
 use arbitrary::Arbitrary;
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer},
+    buffer::{Handle, HostBuffers, ReadBuffer},
     io::Io,
-    net::{Handle, NetOutput, NetReadParams, NetYield},
     pump::{Pump, PumpState},
 };
 use io_managesieve::{
@@ -40,6 +39,7 @@ use io_managesieve::{
     },
     send::{MAX_RESPONSE, ManagesieveCommandSendError, managesieve_response_read},
 };
+use io_net::{NetAnswer, NetOutput, NetReadParams, NetYield};
 use io_sasl::rfc4616::plain::SaslPlainCreds;
 use libfuzzer_sys::fuzz_target;
 

@@ -18,9 +18,9 @@
 //! };
 //!
 //! io_free::app! {
-//!     net: io_free_hosts::net::std;
-//!     env: io_free_hosts::env::std;
-//!     random: io_free_hosts::random;
+//!     net: io_net_std;
+//!     env: io_env_std;
+//!     random: io_random_std;
 //! }
 //!
 //! let mut app = App::new(&config);
@@ -39,7 +39,7 @@
 //! ## STARTTLS by hand
 //!
 //! A session opened in cleartext upgrades with
-//! [`ManagesieveRun::managesieve_start_tls`], then runs io-free's
+//! [`ManagesieveRun::managesieve_start_tls`], then runs io-net's
 //! `tls_upgrade` under the same handle through
 //! [`ManagesieveSession::guard`], then reads the capabilities again, since
 //! a server sends them anew over TLS.
@@ -54,6 +54,7 @@
 //!     rfc5804::capability::ManagesieveCapabilities,
 //!     session::ManagesieveSessionOpenError,
 //! };
+//! use io_net::NetAsk;
 //!
 //! fn upgrade(
 //!     app: &mut impl ManagesieveRun,
@@ -86,10 +87,9 @@ use core::future::Future;
 
 use alloc::{string::String, vec::Vec};
 
-use io_free::{
-    net::{Handle, NetIo},
-    random::RandomIo,
-};
+use io_free::buffer::Handle;
+use io_net::{NetAsk, NetIo};
+use io_random::RandomIo;
 use io_sasl::mechanism::Sasl;
 use log::debug;
 
@@ -171,7 +171,8 @@ io_free::run_traits! {
     /// wants: once a command failed with an error whose
     /// [`is_connection_lost`] is true, the session refuses every command
     /// with [`ManagesieveClientError::ConnectionLost`]. The application
-    /// closes its stream (`App::close`) and opens a new session.
+    /// closes its stream (`app.run(|io| io.close(session.handle))`) and
+    /// opens a new session.
     ///
     /// [`is_connection_lost`]: ManagesieveClientError::is_connection_lost
     pub trait ManagesieveRun;
@@ -181,7 +182,7 @@ io_free::run_traits! {
     /// Everything [`ManagesieveRun`] says holds; each future is `Send`, so
     /// that a command moves onto a spawned task. A future dropped before it
     /// completes (a timeout, a `select`) leaves the stream out of step: the
-    /// next command fails with io-free's `NetOutOfStep` and loses the
+    /// next command fails with io-net's `NetOutOfStep` and loses the
     /// session.
     pub trait ManagesieveRunAsync;
 

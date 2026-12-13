@@ -15,7 +15,6 @@
 
 mod scripted;
 
-use io_free::net::connect::NetEndpoint;
 use io_managesieve::{
     client::{ManagesieveRun, ManagesieveSession, error::ManagesieveClientError},
     rfc5804::{
@@ -25,6 +24,7 @@ use io_managesieve::{
     },
     session::ManagesieveSessionTransport,
 };
+use io_net::connect::NetEndpoint;
 use io_sasl::{mechanism::Sasl, rfc4616::plain::SaslPlainCreds, rfc4752::gssapi::SaslGssapiCreds};
 
 use crate::scripted::Step;

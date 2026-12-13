@@ -5,7 +5,7 @@
 
 use core::{error::Error, fmt};
 
-use io_free::net::NetError;
+use io_net::NetError;
 
 use crate::{
     rfc5804::{
@@ -59,7 +59,7 @@ impl ManagesieveClientError {
     /// unanswered, a greeting or a STARTTLS OK carrying more bytes (the
     /// session refused, the server waiting for a TLS handshake after
     /// STARTTLS), a failed TLS upgrade, a request refused on a stream a
-    /// dropped run left out of step (io-free's `NetOutOfStep`), and
+    /// dropped run left out of step (io-net's `NetOutOfStep`), and
     /// [`ConnectionLost`](Self::ConnectionLost) itself.
     ///
     /// The session ends on a BYE, whichever command it answered, the

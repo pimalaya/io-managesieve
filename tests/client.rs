@@ -20,11 +20,7 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use io_free::{
-    net::{NetError, NetOutOfStep, connect::NetEndpoint},
-    random::RandomError,
-    run::Run,
-};
+use io_free::run::Run;
 use io_managesieve::{
     client::{
         ManagesieveRun, ManagesieveRunAsync, ManagesieveSession, error::ManagesieveClientError,
@@ -43,6 +39,8 @@ use io_managesieve::{
         default_alpn, default_port,
     },
 };
+use io_net::{NetAsk, NetError, NetOutOfStep, connect::NetEndpoint};
+use io_random::RandomError;
 use io_sasl::{
     mechanism::{Sasl, SaslMechanism},
     rfc4616::plain::{SaslPlainCreds, SaslPlainError},

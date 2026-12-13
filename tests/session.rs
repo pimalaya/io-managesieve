@@ -12,18 +12,13 @@ mod scripted;
 mod session {
     use alloc::{string::ToString, vec, vec::Vec};
 
-    use io_free::{
-        io::Io,
-        net::{
-            Handle,
-            connect::{NetEndpoint, NetProfile},
-        },
-    };
+    use io_free::{buffer::Handle, io::Io};
     #[cfg(feature = "scram")]
     use io_managesieve::rfc5804::authenticate::ManagesieveAuthenticateError;
     use io_managesieve::{
         coroutine::Managesieve, rfc5804::starttls::ManagesieveStartTlsError, session::*,
     };
+    use io_net::connect::{NetEndpoint, NetProfile};
     #[cfg(feature = "scram")]
     use io_sasl::rfc5802::SaslScramOptions;
     use io_sasl::{

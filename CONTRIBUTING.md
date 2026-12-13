@@ -23,7 +23,7 @@ The response parser is one pass rather than `is_complete` then `parse`. Finding 
 
 ## Feature matrix
 
-`client` gates the coroutines on io-free, the blessed exception, and the extension traits `ManagesieveRun` and `ManagesieveRunAsync`, all no_std. No feature builds a host nor picks a TLS provider: the application's catalogue does, its net module owning the TLS settings, the proxy and the deadlines. `url` adds the session's URL reading.
+`client` gates the coroutines on io-free and the io-net and io-random requests, the blessed exceptions, and the extension traits `ManagesieveRun` and `ManagesieveRunAsync`, all no_std. No feature builds a host nor picks a TLS provider: the application's catalogue does, its net module owning the TLS settings, the proxy and the deadlines. `url` adds the session's URL reading.
 
 `scram` pulls the crypto crates the SCRAM exchange needs and no randomness: the coroutines take the nonce with the credentials, and `managesieve_session_open` draws a missing one from the catalogue's random module, so the crate needs neither `rand` nor std. It enables both io-sasl SCRAM features rather than one: RFC 5804 section 2.1 tells client implementations to implement SCRAM-SHA-1, so a default build carrying only the SHA-2 profiles would not conform.
 
@@ -62,7 +62,7 @@ Never twist the code to move the number. Code no test can reach is either dead, 
 
 The number to expect is 94.26% (837 of 888 lines, `--engine llvm`, all features, 2026-12-05, after the move to io-free removed the `State` enums whose `Display` impls the old 89.37% counted short). The std client it counted short (its TLS arms and host failures) left the crate on 2026-12-09, so the figure is to measure again. A drop below that figure should be treated as untested code until a mutation shows otherwise.
 
-tarpaulin.toml keeps the examples and the fuzz targets out of the measured surface: the first need a live server, reached through io-free-hosts' modules, the second are a separate cargo package the coverage run never builds.
+tarpaulin.toml keeps the examples and the fuzz targets out of the measured surface: the first need a live server, reached through the io-net-std, io-env-std and io-random-std modules, the second are a separate cargo package the coverage run never builds.
 
 ## Fuzzing
 
@@ -81,4 +81,4 @@ Sieve itself. This library never parses a script: the server compiles it and rep
 
 Authentication payloads. io-sasl computes what a mechanism sends and checks what it receives; this crate carries the bytes, base64-encodes them and frames them. A mismatched server signature is io-sasl's failure, a challenge arriving where the grammar has none is this crate's.
 
-Sockets, TLS, proxies and deadlines. The application's catalogue holds them, in its net module ([io-free-hosts](https://github.com/pimalaya/io-free-hosts) ships one). The coroutines name a transport and never touch one.
+Sockets, TLS, proxies and deadlines. The application's catalogue holds them, in its net module ([io-net-std](https://github.com/pimalaya/io-net-std) is one). The coroutines name a transport and never touch one.

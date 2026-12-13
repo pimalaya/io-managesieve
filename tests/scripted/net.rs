@@ -8,10 +8,9 @@
 use io_free::{
     app::{self, Serve, ServeAsync},
     buffer::HostBuffers,
-    net::{Net, NetIo, NetYield},
     pump::Answer,
-    slot,
 };
+use io_net::{Net, NetIo, NetSlot, NetYield};
 
 use crate::scripted::{Script, Step};
 
@@ -58,4 +57,4 @@ impl<V: NetIo> ServeAsync<Net, V> for NetScripted {
 pub type Module<'a> = NetScripted;
 
 /// Its slot.
-pub type Slot = slot::Net;
+pub type Slot = NetSlot;

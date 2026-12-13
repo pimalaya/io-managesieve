@@ -6,8 +6,8 @@ Sieve is the language a mail server runs to file, forward and answer incoming ma
 
 This library is composed of 2 layers, both no_std, behind the `client` feature (enabled by default):
 
-- Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free): `async fn`s containing the whole ManageSieve logic, run by any host, blocking or async
-- High-level **commands**: `ManagesieveRun` and `ManagesieveRunAsync`, io-free's runners extended with the ManageSieve commands, called on the application's `app!` catalogue; the sockets, TLS, proxy, deadlines and the random bytes of the SCRAM nonce belong to its net and random modules ([io-free-hosts](https://github.com/pimalaya/io-free-hosts) ships them)
+- Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free) and the requests of [io-net](https://github.com/pimalaya/io-net) and [io-random](https://github.com/pimalaya/io-random): `async fn`s containing the whole ManageSieve logic, run by any host, blocking or async
+- High-level **commands**: `ManagesieveRun` and `ManagesieveRunAsync`, io-free's runners extended with the ManageSieve commands, called on the application's `app!` catalogue; the sockets, TLS, proxy, deadlines and the random bytes of the SCRAM nonce belong to its net and random modules ([io-net-std](https://github.com/pimalaya/io-net-std) and [io-random-std](https://github.com/pimalaya/io-random-std) ship them)
 
 ## Table of contents
 
@@ -58,15 +58,17 @@ The `sieve://` URL scheme of RFC 5804 section 3 is read for the server it names.
 An application declares its catalogue once with io-free's `app!`, opens a session on it, then calls the commands of `ManagesieveRun`, lending each the `ManagesieveSession` it opened:
 
 ```rust,ignore
+use io_free::run::Run;
 use io_managesieve::{
     client::ManagesieveRun,
     session::{ManagesieveSessionOpenOptions, ManagesieveSessionTransport},
 };
+use io_net::NetAsk;
 
 io_free::app! {
-    net: io_free_hosts::net::std;
-    env: io_free_hosts::env::std;
-    random: io_free_hosts::random;
+    net: io_net_std;
+    env: io_env_std;
+    random: io_random_std;
 }
 
 let mut app = App::new(&config);
@@ -80,7 +82,7 @@ for script in app.managesieve_script_list(&mut session)? {
 }
 
 app.managesieve_logout(&mut session)?;
-app.close(session.handle)?;
+app.run(|io| io.close(session.handle))?;
 ```
 
 An async catalogue (`app_async!`) runs the same commands through `ManagesieveRunAsync`, each a `Send` future.

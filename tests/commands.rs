@@ -20,7 +20,6 @@ mod send {
     use io_free::{
         buffer::ReadBuffer,
         io::Io,
-        net::{NetError, NetReadParams, NetYield},
         pump::{Pump, PumpState},
     };
     use io_managesieve::{
@@ -28,6 +27,7 @@ mod send {
         rfc5804::response::{ManagesieveResponseParseError, ManagesieveStatus},
         send::*,
     };
+    use io_net::{NetAnswer, NetError, NetReadParams, NetYield};
 
     use crate::scripted::{HANDLE, Step::*, run, script};
 
@@ -552,12 +552,13 @@ mod noop {
 
     use alloc::{string::ToString, vec::Vec};
 
-    use io_free::{io::Io, net::NetError};
+    use io_free::io::Io;
     use io_managesieve::{
         coroutine::Managesieve,
         rfc5804::noop::*,
         send::{ManagesieveCommandFailure, ManagesieveCommandSendError},
     };
+    use io_net::NetError;
 
     use crate::scripted::{HANDLE, Step::*, script};
 

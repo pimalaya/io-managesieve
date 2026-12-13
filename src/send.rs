@@ -35,10 +35,8 @@ use core::{error::Error, fmt};
 
 use alloc::vec::Vec;
 
-use io_free::{
-    io::Io,
-    net::{Handle, NetError},
-};
+use io_free::{buffer::Handle, io::Io};
+use io_net::{NetAsk, NetError};
 use log::{debug, trace};
 
 use crate::{

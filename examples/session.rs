@@ -1,29 +1,30 @@
 //! # Session on a catalogue
 //!
-//! Opens a session on a catalogue of io-free-hosts modules: the
-//! connection, the greeting, STARTTLS when the URL is `sieve://`, then
-//! PLAIN; lists the scripts and logs out. The net module owns the TLS
-//! settings, the system proxy and the deadlines.
+//! Opens a session on a catalogue of io-net-std, io-env-std and
+//! io-random-std modules: the connection, the greeting, STARTTLS when the
+//! URL is `sieve://`, then PLAIN; lists the scripts and logs out. The net
+//! module owns the TLS settings, the system proxy and the deadlines.
 //!
 //! Run with:
 //! `URL=sieves://mail.example.org LOGIN=alice PASSWORD=secret cargo run --example session --features url`
 
 use std::{env, error::Error, sync::Arc, time::Duration};
 
-use io_free::{app::READ_CAPACITY, buffer::ReadBuffers};
-use io_free_hosts::net::view::NetView;
+use io_free::{app::READ_CAPACITY, buffer::ReadBuffers, run::Run};
 use io_managesieve::{
     client::ManagesieveRun,
     send::MAX_RESPONSE,
     session::{ManagesieveSessionOpenOptions, ManagesieveSessionTransport},
 };
+use io_net::NetAsk;
+use io_net_std::view::NetView;
 use io_sasl::rfc4616::plain::SaslPlainCreds;
 use url::Url;
 
 io_free::app! {
-    net: io_free_hosts::net::std;
-    env: io_free_hosts::env::std;
-    random: io_free_hosts::random;
+    net: io_net_std;
+    env: io_env_std;
+    random: io_random_std;
 }
 
 /// The application's configuration: the net view alone, shared with the
@@ -74,7 +75,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
 
     app.managesieve_logout(&mut session)?;
-    app.close(session.handle)?;
+    app.run(|io| io.close(session.handle))?;
 
     Ok(())
 }

@@ -38,4 +38,4 @@ Authentication SHALL be skipped only when no mechanism is given, ManageSieve hav
 `default_port` SHALL answer 4190 whatever the scheme, and `default_alpn` SHALL answer an empty list, no ALPN identifier being registered for ManageSieve. Both SHALL stay reachable under `client` alone, config layers being what read them.
 
 ### Requirement: Network profile and ALPN
-`ManagesieveSessionOpenOptions` SHALL carry the `alpn` protocols offered on the TLS session, implicit or after STARTTLS, and the io-free `profile` the connection opens with, which the catalogue's net module maps to its TLS settings.
+`ManagesieveSessionOpenOptions` SHALL carry the `alpn` protocols offered on the TLS session, implicit or after STARTTLS, and the io-net `profile` the connection opens with, which the catalogue's net module maps to its TLS settings.

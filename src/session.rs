@@ -35,7 +35,6 @@
 //! use io_free::{
 //!     buffer::ReadBuffer,
 //!     io::Io,
-//!     net::NetYield,
 //!     pump::{Pump, PumpState},
 //! };
 //! use io_managesieve::{
@@ -46,6 +45,7 @@
 //!         managesieve_session_open,
 //!     },
 //! };
+//! use io_net::NetYield;
 //! use io_sasl::rfc4616::plain::SaslPlainCreds;
 //!
 //! let transport = ManagesieveSessionTransport::Tcp {
@@ -105,12 +105,10 @@ use core::{error::Error, fmt};
 use alloc::{format, string::ToString};
 use alloc::{string::String, vec::Vec};
 
-use io_free::{
-    io::Io,
-    net::{
-        Handle, NetError,
-        connect::{NetEndpoint, NetProfile},
-    },
+use io_free::{buffer::Handle, io::Io};
+use io_net::{
+    NetAsk, NetError,
+    connect::{NetEndpoint, NetProfile},
 };
 use io_sasl::mechanism::{Sasl, SaslMechanism};
 #[cfg(feature = "scram")]

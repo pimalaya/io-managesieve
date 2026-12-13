@@ -11,11 +11,11 @@ mod scripted;
 use std::sync::Mutex;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
-use io_free::net::connect::NetEndpoint;
 use io_managesieve::{
     client::ManagesieveRun, rfc5804::authenticate::ManagesieveAuthenticateOptions,
     session::ManagesieveSessionTransport,
 };
+use io_net::connect::NetEndpoint;
 use io_sasl::rfc4616::plain::SaslPlainCreds;
 use log::{LevelFilter, Log, Metadata, Record};
 

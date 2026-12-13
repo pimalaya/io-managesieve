@@ -19,16 +19,16 @@ use core::{future::Future, pin::pin};
 use std::collections::VecDeque;
 
 use io_free::{
-    buffer::{HostBuffers, ReadBuffer},
-    net::{
-        Handle, NetClose, NetError, NetIo, NetRead, NetWrite, NetYield,
-        connect::{NetConnect, NetConnectTo, NetEndpoint, NetProfile},
-        tls::NetTlsUpgrade,
-    },
+    buffer::{Handle, HostBuffers, ReadBuffer},
     pump::{Answer, Pump, PumpState},
     vocab::Yields,
 };
 use io_managesieve::coroutine::{Managesieve, ManagesieveOutput, ManagesieveYield};
+use io_net::{
+    NetAnswer, NetClose, NetError, NetIo, NetRead, NetWrite, NetYield,
+    connect::{NetConnect, NetConnectTo, NetEndpoint, NetProfile},
+    tls::NetTlsUpgrade,
+};
 
 /// The handle every scripted connection gets.
 pub const HANDLE: Handle = Handle(0);
@@ -185,7 +185,6 @@ impl<'a> Script<'a> {
             }
             (NetYield::Close(handle), Step::Close(expected)) => {
                 assert_eq!(handle, expected, "unexpected close");
-                answer.buffers().remove(handle);
                 answer.reply(<V as Yields<NetClose>>::reply(Ok(())));
             }
             (ask, step) => panic!("expected {step:?}, got {}", describe(&ask)),

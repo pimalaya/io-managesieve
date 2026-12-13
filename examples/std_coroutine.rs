@@ -20,9 +20,8 @@ use std::{
 };
 
 use io_free::{
-    buffer::ReadBuffer,
+    buffer::{Handle, ReadBuffer},
     io::Io,
-    net::{Handle, NetOutput, NetReadParams, NetWriteParams, NetYield},
     pump::{Pump, PumpState},
 };
 use io_managesieve::{
@@ -35,6 +34,7 @@ use io_managesieve::{
     },
     send::MAX_RESPONSE,
 };
+use io_net::{NetAnswer, NetOutput, NetReadParams, NetWriteParams, NetYield};
 use io_sasl::rfc4616::plain::SaslPlainCreds;
 
 const IO: Io<Managesieve> = Io::new();

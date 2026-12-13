@@ -18,15 +18,15 @@ mod scripted;
 use std::pin::pin;
 
 use io_free::{
-    buffer::ReadBuffer,
+    buffer::{Handle, ReadBuffer},
     io::Io,
-    net::{Handle, NetWriteParams, NetYield},
     pump::{Pump, PumpState},
 };
 use io_managesieve::{
     coroutine::{Managesieve, ManagesieveYield},
     rfc5804::authenticate::{ManagesieveAuthenticateOptions, managesieve_authenticate},
 };
+use io_net::{NetWriteParams, NetYield};
 use io_sasl::{
     login::SaslLoginCreds, mechanism::Sasl, rfc4422::external::SaslExternalCreds,
     rfc4505::anonymous::SaslAnonymousCreds, rfc4616::plain::SaslPlainCreds,

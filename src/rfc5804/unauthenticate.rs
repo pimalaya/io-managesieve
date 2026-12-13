@@ -25,9 +25,8 @@
 //! };
 //!
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{Handle, NetOutput, NetReadParams, NetWriteParams, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
 //! use io_managesieve::{
@@ -35,6 +34,7 @@
 //!     rfc5804::unauthenticate::managesieve_unauthenticate,
 //!     send::MAX_RESPONSE,
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetReadParams, NetWriteParams, NetYield};
 //!
 //! let mut stream = TcpStream::connect("localhost:4190").unwrap();
 //!
@@ -68,7 +68,7 @@
 
 use alloc::vec::Vec;
 
-use io_free::{io::Io, net::Handle};
+use io_free::{buffer::Handle, io::Io};
 use log::debug;
 
 use crate::{coroutine::ManagesieveIo, send::*};

@@ -53,9 +53,8 @@
 //! };
 //!
 //! use io_free::{
-//!     buffer::ReadBuffer,
+//!     buffer::{Handle, ReadBuffer},
 //!     io::Io,
-//!     net::{Handle, NetOutput, NetReadParams, NetWriteParams, NetYield},
 //!     pump::{Pump, PumpState},
 //! };
 //! use io_managesieve::{
@@ -68,6 +67,7 @@
 //!     },
 //!     send::MAX_RESPONSE,
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetReadParams, NetWriteParams, NetYield};
 //! use io_sasl::rfc4616::plain::SaslPlainCreds;
 //!
 //! let mut stream = TcpStream::connect("localhost:4190").unwrap();
@@ -130,7 +130,9 @@ use core::{error::Error, fmt};
 use alloc::{boxed::Box, vec::Vec};
 
 use base64::{Engine, engine::general_purpose::STANDARD as base64};
-use io_free::{io::Io, net::Handle, random::RandomError};
+use io_free::{buffer::Handle, io::Io};
+use io_net::NetAsk;
+use io_random::{RandomAsk, RandomError};
 #[cfg(feature = "cram-md5")]
 use io_sasl::rfc2195::cram_md5::{SaslCramMd5, SaslCramMd5Error};
 use io_sasl::{
