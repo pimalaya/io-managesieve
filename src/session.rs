@@ -546,3 +546,112 @@ fn discloses_credential(mechanism: SaslMechanism) -> bool {
             | SaslMechanism::XOAuth2
     )
 }
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "url")]
+    use alloc::{format, string::ToString};
+
+    #[cfg(feature = "url")]
+    use url::Url;
+
+    use crate::session::*;
+
+    #[cfg(feature = "url")]
+    #[test]
+    fn urls_map_onto_transports() {
+        let url = Url::parse("sieve://example.org").unwrap();
+        let expected = ManagesieveSessionTransport::Tcp {
+            host: "example.org".to_string(),
+            port: 4190,
+        };
+        assert_eq!(
+            ManagesieveSessionTransport::from_url(&url).unwrap(),
+            expected
+        );
+
+        let url = Url::parse("sieves://example.org:5190").unwrap();
+        let expected = ManagesieveSessionTransport::Tls {
+            host: "example.org".to_string(),
+            port: 5190,
+        };
+        assert_eq!(
+            ManagesieveSessionTransport::from_url(&url).unwrap(),
+            expected
+        );
+
+        let url = Url::parse("unix:///run/sieve.sock").unwrap();
+        let expected = ManagesieveSessionTransport::Unix("/run/sieve.sock".to_string());
+        assert_eq!(
+            ManagesieveSessionTransport::from_url(&url).unwrap(),
+            expected
+        );
+
+        let url = Url::parse("http://example.org").unwrap();
+        let err = ManagesieveSessionTransport::from_url(&url).unwrap_err();
+        assert!(matches!(
+            err,
+            ManagesieveSessionOpenError::UrlUnsupportedScheme(_, _)
+        ));
+
+        let url = Url::parse("sieve://").unwrap();
+        let err = ManagesieveSessionTransport::from_url(&url).unwrap_err();
+        assert!(matches!(
+            err,
+            ManagesieveSessionOpenError::UrlMissingHost(_)
+        ));
+    }
+
+    #[cfg(feature = "url")]
+    #[test]
+    fn url_errors_show_scheme_host_and_port_only() {
+        let url = Url::parse("https://alice:hunter2@example.org:8443/sieve?token=abc").unwrap();
+        let err = ManagesieveSessionTransport::from_url(&url).unwrap_err();
+        assert_eq!(
+            "ManageSieve URL `https://example.org:8443` has unsupported scheme `https` \
+             (expected `sieve`, `sieves` or `unix`)",
+            err.to_string()
+        );
+
+        let url = Url::parse("sieve:alice:hunter2").unwrap();
+        let err = ManagesieveSessionTransport::from_url(&url).unwrap_err();
+        assert_eq!("ManageSieve URL `sieve:` has no host", err.to_string());
+
+        let url = Url::parse("alice:hunter2@example.org").unwrap();
+        let err = ManagesieveSessionTransport::from_url(&url).unwrap_err();
+        let shown = format!("{err} {err:?}");
+        assert!(!shown.contains("alice"), "{shown}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+    }
+
+    #[cfg(feature = "url")]
+    #[test]
+    fn an_ipv6_url_host_loses_its_brackets() {
+        let url = Url::parse("sieves://[2001:db8::25]:5190").unwrap();
+        let expected = ManagesieveSessionTransport::Tls {
+            host: "2001:db8::25".to_string(),
+            port: 5190,
+        };
+        assert_eq!(
+            ManagesieveSessionTransport::from_url(&url).unwrap(),
+            expected
+        );
+
+        let url = Url::parse("sieve://192.0.2.25").unwrap();
+        let expected = ManagesieveSessionTransport::Tcp {
+            host: "192.0.2.25".to_string(),
+            port: 4190,
+        };
+        assert_eq!(
+            ManagesieveSessionTransport::from_url(&url).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn the_default_port_ignores_the_scheme_and_alpn_stays_empty() {
+        assert_eq!(default_port("sieve"), 4190);
+        assert_eq!(default_port("sieves"), 4190);
+        assert!(default_alpn().is_empty());
+    }
+}

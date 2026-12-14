@@ -1,7 +1,7 @@
 //! # Commands
 //!
 //! Each command coroutine of [RFC 5804] and the command exchange they share,
-//! run on the scripted host: a success, a rejection, an EOF, and whatever
+//! driven by hand: a success, a rejection, an EOF, and whatever
 //! that command gets wrong on its own, pinning the exact bytes it writes.
 //!
 //! [RFC 5804]: https://www.rfc-editor.org/rfc/rfc5804
@@ -301,94 +301,13 @@ mod capability {
     use io_free::io::Io;
     use io_managesieve::{
         coroutine::Managesieve,
-        rfc5804::{
-            capability::*,
-            response::{ManagesieveDataLine, ManagesieveResponse, ManagesieveToken},
-        },
+        rfc5804::capability::*,
         send::{ManagesieveCommandFailure, ManagesieveCommandSendError},
     };
 
     use crate::scripted::{HANDLE, Step::*, script};
 
     const IO: Io<Managesieve> = Io::new();
-
-    #[test]
-    fn reads_every_capability_the_specification_defines() {
-        let buf = b"\"IMPlemENTATION\" \"Example1 ManageSieved v001\"\r\n\
-                    \"SASl\" \"PLAIN SCRAM-SHA-1\"\r\n\
-                    \"SIeVE\" \"fileinto vacation\"\r\n\
-                    \"StaRTTLS\"\r\n\
-                    \"NOTIFY\" \"xmpp mailto\"\r\n\
-                    \"MAXREdIRECTS\" \"5\"\r\n\
-                    \"LANGUAGE\" \"ru\"\r\n\
-                    \"OWNER\" \"alexey@example.com\"\r\n\
-                    \"UNAUTHENTICATE\"\r\n\
-                    \"VERSION\" \"1.0\"\r\n\
-                    OK\r\n";
-
-        let (response, _) = ManagesieveResponse::parse(buf).unwrap().unwrap();
-        let capabilities = ManagesieveCapabilities::parse(&response.data);
-
-        assert_eq!(
-            capabilities.implementation().unwrap(),
-            "Example1 ManageSieved v001"
-        );
-        assert_eq!(capabilities.version().unwrap(), "1.0");
-        assert_eq!(capabilities.sasl(), vec!["PLAIN", "SCRAM-SHA-1"]);
-        assert_eq!(capabilities.sieve(), vec!["fileinto", "vacation"]);
-        assert_eq!(capabilities.notify(), vec!["xmpp", "mailto"]);
-        assert_eq!(capabilities.max_redirects(), Some(5));
-        assert_eq!(capabilities.language().unwrap(), "ru");
-        assert_eq!(capabilities.owner().unwrap(), "alexey@example.com");
-        assert!(capabilities.starttls());
-        assert!(capabilities.unauthenticate());
-    }
-
-    #[test]
-    fn answers_nothing_for_what_the_server_left_out() {
-        let capabilities = ManagesieveCapabilities::default();
-
-        assert!(capabilities.implementation().is_none());
-        assert!(capabilities.version().is_none());
-        assert!(capabilities.language().is_none());
-        assert!(capabilities.owner().is_none());
-        assert!(capabilities.max_redirects().is_none());
-        assert!(capabilities.sasl().is_empty());
-        assert!(capabilities.sieve().is_empty());
-        assert!(capabilities.notify().is_empty());
-        assert!(!capabilities.starttls());
-        assert!(!capabilities.unauthenticate());
-        assert!(!capabilities.has("SIEVE"));
-    }
-
-    #[test]
-    fn skips_a_line_opening_on_something_other_than_a_name() {
-        let data = vec![
-            ManagesieveDataLine {
-                tokens: vec![ManagesieveToken::Atom(String::from("ACTIVE"))],
-            },
-            ManagesieveDataLine {
-                tokens: vec![
-                    ManagesieveToken::String(b"SIEVE".to_vec()),
-                    ManagesieveToken::String(b"fileinto".to_vec()),
-                ],
-            },
-        ];
-
-        let capabilities = ManagesieveCapabilities::parse(&data);
-
-        assert_eq!(capabilities.to_string(), "SIEVE fileinto");
-        assert!(capabilities.max_redirects().is_none());
-    }
-
-    #[test]
-    fn ignores_a_maxredirects_that_is_not_a_number() {
-        let buf = b"\"MAXREDIRECTS\" \"many\"\r\nOK\r\n";
-        let (response, _) = ManagesieveResponse::parse(buf).unwrap().unwrap();
-        let capabilities = ManagesieveCapabilities::parse(&response.data);
-
-        assert!(capabilities.max_redirects().is_none());
-    }
 
     #[test]
     fn success_returns_the_capabilities() {
@@ -1094,6 +1013,10 @@ mod deletescript {
         };
 
         assert_eq!(completion.code, Some(ManagesieveResponseCode::Active));
+        assert_eq!(
+            err.to_string(),
+            "ManageSieve DELETESCRIPT failed: NO (ACTIVE) You may not delete an active script"
+        );
     }
 
     #[test]

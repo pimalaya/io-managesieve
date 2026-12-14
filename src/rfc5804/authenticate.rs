@@ -791,3 +791,25 @@ fn step<E>(state: SaslCoroutineState<SaslYield, Result<(), E>>) -> Result<Option
         SaslCoroutineState::Complete(result) => result.map(|()| None),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use alloc::format;
+
+    use io_sasl::mechanism::SaslMechanism;
+
+    use crate::rfc5804::authenticate::ManagesieveAuthenticateCommand;
+
+    #[test]
+    fn the_command_keeps_its_initial_response_out_of_debug() {
+        let cmd = ManagesieveAuthenticateCommand {
+            mechanism: SaslMechanism::Plain,
+            initial_response: Some(b"\0alice\0secret".to_vec().into()),
+        };
+
+        let debug = format!("{cmd:?}");
+        let secret = format!("{:?}", b"secret");
+
+        assert!(!debug.contains(secret.trim_matches(['[', ']'])), "{debug}");
+    }
+}

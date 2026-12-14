@@ -260,3 +260,254 @@ impl From<ManagesieveSessionOpenError> for ManagesieveClientError {
         Self::SessionOpen(err)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use core::error::Error;
+
+    use alloc::{
+        boxed::Box,
+        format,
+        string::{String, ToString},
+        vec,
+        vec::Vec,
+    };
+
+    use io_net::{NetError, NetOutOfStep};
+    use io_random::RandomError;
+    #[cfg(feature = "scram")]
+    use io_sasl::rfc5802::SaslScramError;
+    use io_sasl::{mechanism::SaslMechanism, rfc4616::plain::SaslPlainError};
+
+    use crate::{
+        client::error::ManagesieveClientError,
+        rfc5804::{
+            authenticate::ManagesieveAuthenticateError,
+            getscript::ManagesieveScriptGetError,
+            greeting::ManagesieveGreetingGetError,
+            raw::ManagesieveRawError,
+            response::{
+                ManagesieveCompletion, ManagesieveResponseCode, ManagesieveResponseParseError,
+                ManagesieveStatus,
+            },
+            starttls::ManagesieveStartTlsError,
+        },
+        send::{ManagesieveCommandError, ManagesieveCommandFailure, ManagesieveCommandSendError},
+        session::ManagesieveSessionOpenError,
+    };
+
+    /// Which failures leave the stream out of step or end the session,
+    /// whichever command they reached, and which leave it between two
+    /// responses of a session still open.
+    #[test]
+    fn the_connection_is_lost_out_of_step_or_closed_only() {
+        let noop = |failure| {
+            ManagesieveClientError::from(ManagesieveCommandError {
+                command: "NOOP",
+                failure,
+            })
+        };
+        let send = |err| noop(ManagesieveCommandFailure::Send(err));
+        let plain = || ManagesieveAuthenticateError::Plain(SaslPlainError::UnexpectedChallenge);
+        let cancel = ManagesieveAuthenticateError::CancelFailed {
+            failure: Box::new(plain()),
+            cause: ManagesieveCommandSendError::Eof,
+        };
+        let parse = ManagesieveResponseParseError::UnterminatedQuoted;
+        let completion = |status| ManagesieveCompletion {
+            status,
+            code: None,
+            text: None,
+        };
+
+        let lost = vec![
+            send(ManagesieveCommandSendError::Eof),
+            send(ManagesieveCommandSendError::ResponseTooLarge),
+            send(ManagesieveCommandSendError::ParseResponse(parse)),
+            send(ManagesieveCommandSendError::Net(NetError::TimedOut)),
+            send(ManagesieveCommandSendError::Net(NetError::failed(
+                NetOutOfStep,
+            ))),
+            ManagesieveClientError::from(cancel),
+            ManagesieveClientError::from(ManagesieveAuthenticateError::InvalidChallenge),
+            ManagesieveClientError::from(ManagesieveSessionOpenError::from(
+                ManagesieveAuthenticateError::Capability(ManagesieveCommandError {
+                    command: "CAPABILITY",
+                    failure: ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof),
+                }),
+            )),
+            ManagesieveClientError::from(ManagesieveStartTlsError::Injection),
+            ManagesieveClientError::from(ManagesieveGreetingGetError::Injection),
+            ManagesieveClientError::from(ManagesieveSessionOpenError::Net(NetError::Interrupted)),
+            ManagesieveClientError::ConnectionLost,
+            noop(ManagesieveCommandFailure::Rejected(completion(
+                ManagesieveStatus::Bye,
+            ))),
+            ManagesieveClientError::from(ManagesieveGreetingGetError::Send(
+                ManagesieveCommandSendError::Eof,
+            )),
+            ManagesieveClientError::from(ManagesieveStartTlsError::Send(
+                ManagesieveCommandSendError::Eof,
+            )),
+            ManagesieveClientError::from(ManagesieveRawError::Send(
+                ManagesieveCommandSendError::Eof,
+            )),
+        ];
+
+        #[cfg(feature = "scram")]
+        let lost = {
+            let mut lost = lost;
+            let mismatch =
+                ManagesieveAuthenticateError::Scram(SaslScramError::ServerSignatureMismatch);
+            let unverified = ManagesieveAuthenticateError::Unverified(Box::new(mismatch));
+            lost.push(ManagesieveClientError::from(unverified));
+            lost
+        };
+
+        for err in lost {
+            assert!(err.is_connection_lost(), "{err:?}");
+        }
+
+        for err in [
+            noop(ManagesieveCommandFailure::Rejected(completion(
+                ManagesieveStatus::No,
+            ))),
+            ManagesieveClientError::from(plain()),
+            ManagesieveClientError::from(ManagesieveAuthenticateError::UnexpectedOk),
+            ManagesieveClientError::from(ManagesieveAuthenticateError::UnsupportedMechanism(
+                SaslMechanism::Gssapi,
+            )),
+            ManagesieveClientError::from(ManagesieveAuthenticateError::Rejected(completion(
+                ManagesieveStatus::No,
+            ))),
+            ManagesieveClientError::from(ManagesieveSessionOpenError::StartTlsUnsupported),
+            ManagesieveClientError::from(ManagesieveGreetingGetError::Rejected(completion(
+                ManagesieveStatus::No,
+            ))),
+            ManagesieveClientError::from(ManagesieveStartTlsError::Rejected(completion(
+                ManagesieveStatus::No,
+            ))),
+            ManagesieveClientError::from(ManagesieveScriptGetError::MissingScript),
+            ManagesieveClientError::from(ManagesieveSessionOpenError::StartTlsOverTls),
+            ManagesieveClientError::from(ManagesieveSessionOpenError::StartTlsOverUnix),
+            ManagesieveClientError::from(ManagesieveSessionOpenError::CleartextAuth(
+                SaslMechanism::Plain,
+            )),
+            ManagesieveClientError::from(ManagesieveAuthenticateError::Random(
+                RandomError::Unavailable,
+            )),
+        ] {
+            assert!(!err.is_connection_lost(), "{err:?}");
+        }
+    }
+
+    /// Every command with no failure of its own, GETSCRIPT and the
+    /// capabilities AUTHENTICATE reads back, each refused with a NO, ended
+    /// by a BYE, then failing on its read: the failure names its command,
+    /// says each level of its chain once, and loses the connection on the
+    /// BYE and on the failed read only.
+    #[test]
+    fn a_failed_command_names_itself_and_says_each_level_once() {
+        const COMMANDS: [&str; 12] = [
+            "CAPABILITY",
+            "LOGOUT",
+            "NOOP",
+            "UNAUTHENTICATE",
+            "HAVESPACE",
+            "LISTSCRIPTS",
+            "GETSCRIPT",
+            "PUTSCRIPT",
+            "CHECKSCRIPT",
+            "SETACTIVE",
+            "DELETESCRIPT",
+            "RENAMESCRIPT",
+        ];
+
+        fn completion(status: ManagesieveStatus, text: &str) -> ManagesieveCompletion {
+            ManagesieveCompletion {
+                status,
+                code: (status == ManagesieveStatus::No).then_some(ManagesieveResponseCode::Active),
+                text: Some(String::from(text)),
+            }
+        }
+
+        /// A failure, the levels of its chain, and whether it loses the
+        /// connection.
+        type Case = (
+            fn() -> ManagesieveCommandFailure,
+            &'static [&'static str],
+            bool,
+        );
+
+        let cases: [Case; 3] = [
+            (
+                || ManagesieveCommandFailure::Rejected(completion(ManagesieveStatus::No, "in use")),
+                &[": NO (ACTIVE) in use"],
+                false,
+            ),
+            (
+                || {
+                    ManagesieveCommandFailure::Rejected(completion(
+                        ManagesieveStatus::Bye,
+                        "shutting down",
+                    ))
+                },
+                &[": BYE shutting down"],
+                true,
+            ),
+            (
+                || {
+                    ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Net(
+                        NetError::TimedOut,
+                    ))
+                },
+                &[
+                    "",
+                    "ManageSieve command failed",
+                    "Network request timed out",
+                ],
+                true,
+            ),
+        ];
+
+        for (failure, levels, lost) in cases {
+            let error = |command| ManagesieveCommandError {
+                command,
+                failure: failure(),
+            };
+
+            let mut errs: Vec<(ManagesieveClientError, &str)> = COMMANDS
+                .iter()
+                .map(|&command| {
+                    let err = match command {
+                        "GETSCRIPT" => ManagesieveScriptGetError::Command(error(command)).into(),
+                        command => error(command).into(),
+                    };
+
+                    (err, command)
+                })
+                .collect();
+
+            errs.push((
+                ManagesieveAuthenticateError::Capability(error("CAPABILITY")).into(),
+                "CAPABILITY",
+            ));
+
+            for (err, command) in errs {
+                let mut expected = vec![format!("ManageSieve {command} failed{}", levels[0])];
+                expected.extend(levels[1..].iter().map(ToString::to_string));
+
+                let mut chain = Vec::new();
+                let mut level: Option<&dyn Error> = Some(&err);
+
+                while let Some(err) = level {
+                    chain.push(err.to_string());
+                    level = err.source();
+                }
+
+                assert_eq!(chain, expected);
+                assert_eq!(err.is_connection_lost(), lost, "{err:?}");
+            }
+        }
+    }
+}

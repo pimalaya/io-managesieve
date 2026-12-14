@@ -12,12 +12,13 @@
 //! nonce left empty, which the AUTHENTICATE coroutine asks.
 //!
 //! ```rust,ignore
+//! use io_free::app;
 //! use io_managesieve::{
 //!     client::{ManagesieveRun, ManagesieveSession},
 //!     session::{ManagesieveSessionOpenOptions, ManagesieveSessionTransport},
 //! };
 //!
-//! io_free::app! {
+//! app! {
 //!     net: io_net_std;
 //!     env: io_env_std;
 //!     random: io_random_std;
@@ -47,6 +48,7 @@
 //! options ask for STARTTLS.
 //!
 //! ```rust,no_run
+//! use io_free::app;
 //! use io_managesieve::{
 //!     client::{
 //!         ManagesieveRun, ManagesieveSession, error::ManagesieveClientError,
@@ -87,7 +89,7 @@ use core::future::Future;
 
 use alloc::{string::String, vec::Vec};
 
-use io_free::buffer::Handle;
+use io_free::{buffer::Handle, run_traits};
 use io_net::{NetAsk, NetIo};
 use io_random::RandomIo;
 use io_sasl::mechanism::Sasl;
@@ -158,7 +160,7 @@ impl ManagesieveSession {
     }
 }
 
-io_free::run_traits! {
+run_traits! {
     /// The ManageSieve commands, run blocking on a catalogue.
     ///
     /// The coroutines read with no deadline of their own: the catalogue's

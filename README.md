@@ -91,7 +91,7 @@ See documentation at [docs.rs](https://docs.rs/io-managesieve/latest/io_managesi
 
 ## Examples
 
-Complete runnable programs live in [./examples](./examples); [./tests](./tests) runs whole sessions on a test catalogue over a scripted server and demonstrates the same API.
+Complete runnable programs live in [./examples](./examples); [./tests](./tests) drives each coroutine by hand and demonstrates the same API.
 
 ## License
 

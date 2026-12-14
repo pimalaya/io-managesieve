@@ -10,7 +10,7 @@
 
 use std::{env, error::Error, sync::Arc, time::Duration};
 
-use io_free::{app::READ_CAPACITY, buffer::ReadBuffers, run::Run};
+use io_free::{app, app::READ_CAPACITY, buffer::ReadBuffers, run::Run};
 use io_managesieve::{
     client::ManagesieveRun,
     send::MAX_RESPONSE,
@@ -21,7 +21,7 @@ use io_net_std::view::NetView;
 use io_sasl::rfc4616::plain::SaslPlainCreds;
 use url::Url;
 
-io_free::app! {
+app! {
     net: io_net_std;
     env: io_env_std;
     random: io_random_std;

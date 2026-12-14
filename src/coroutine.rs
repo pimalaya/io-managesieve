@@ -18,7 +18,7 @@
 //! network group and io-random's [`RandomBytes`].
 
 use io_free::{vocab, vocab::Yields};
-use io_net::{NetRead, NetWrite, connect::NetConnect, tls::NetTlsUpgrade};
+use io_net::{NetRead, NetWrite, connect::NetConnect, net_group, tls::NetTlsUpgrade};
 use io_random::{RandomBytes, RandomIo};
 
 /// What every ManageSieve command asks: bytes.
@@ -46,7 +46,7 @@ impl<V> ManagesieveSessionIo for V where
 
 vocab! {
     Managesieve, ManagesieveYield, ManagesieveOutput {
-        Net(group io_net::net_group),
+        Net(group net_group),
         Random(RandomBytes),
     }
 }

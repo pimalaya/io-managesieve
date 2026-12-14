@@ -19,13 +19,13 @@
 use core::{mem, str};
 
 use alloc::vec::Vec;
-#[cfg(any(feature = "client", test))]
+#[cfg(feature = "client")]
 use alloc::{format, string::String};
 
 use crate::rfc5804::response::{MAX_LITERAL, ManagesieveResponseParseError};
 
 /// The octets a quoted string may hold between its double quotes.
-#[cfg(any(feature = "client", test))]
+#[cfg(feature = "client")]
 const QUOTED_MAX: usize = 1024;
 
 /// One lexed item of a response line.
@@ -268,7 +268,7 @@ fn is_atom_special(byte: u8) -> bool {
 /// [`literal`], which carries any octet sequence at all.
 ///
 /// [RFC 5804 section 4]: https://www.rfc-editor.org/rfc/rfc5804#section-4
-#[cfg(any(feature = "client", test))]
+#[cfg(feature = "client")]
 pub(crate) fn quote(value: &[u8]) -> Option<Vec<u8>> {
     let escapes = value
         .iter()
@@ -299,7 +299,7 @@ pub(crate) fn quote(value: &[u8]) -> Option<Vec<u8>> {
 /// The `+` form is the only one a client may send, and it is what lets
 /// a whole command travel in a single write rather than waiting for a
 /// continuation the protocol does not have.
-#[cfg(any(feature = "client", test))]
+#[cfg(feature = "client")]
 pub(crate) fn literal(value: &[u8]) -> Vec<u8> {
     let marker = format!("{{{}+}}\r\n", value.len());
     let mut bytes = Vec::with_capacity(marker.len() + value.len());
@@ -311,13 +311,13 @@ pub(crate) fn literal(value: &[u8]) -> Vec<u8> {
 
 /// Renders `value` as a string, quoted when it fits and literal
 /// otherwise.
-#[cfg(any(feature = "client", test))]
+#[cfg(feature = "client")]
 pub(crate) fn string(value: &[u8]) -> Vec<u8> {
     quote(value).unwrap_or_else(|| literal(value))
 }
 
 /// Renders bytes for a trace log, escaping what a terminal would eat.
-#[cfg(any(feature = "client", test))]
+#[cfg(feature = "client")]
 pub(crate) fn escape_byte_string(bytes: &[u8]) -> String {
     bytes
         .iter()
@@ -334,7 +334,7 @@ pub(crate) fn escape_byte_string(bytes: &[u8]) -> String {
 
 /// Whether `byte` is one of the two QUOTED-SPECIALS a quoted string
 /// escapes.
-#[cfg(any(feature = "client", test))]
+#[cfg(feature = "client")]
 fn is_quoted_special(byte: u8) -> bool {
     byte == b'"' || byte == b'\\'
 }
@@ -343,9 +343,11 @@ fn is_quoted_special(byte: u8) -> bool {
 mod tests {
     use alloc::{format, vec};
 
+    #[cfg(feature = "client")]
+    use crate::utils::QUOTED_MAX;
     use crate::{
         rfc5804::response::{MAX_LITERAL, ManagesieveResponseParseError},
-        utils::{QUOTED_MAX, *},
+        utils::*,
     };
 
     #[test]
@@ -499,6 +501,7 @@ mod tests {
         ));
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn quotes_what_fits_and_falls_back_to_a_literal() {
         assert_eq!(string(b"main"), b"\"main\"");
@@ -510,6 +513,7 @@ mod tests {
         assert!(string(&long).starts_with(b"{1025+}\r\n"));
     }
 
+    #[cfg(feature = "client")]
     #[test]
     fn escapes_bytes_for_a_trace_log() {
         assert_eq!(escape_byte_string(b"OK\r\n\x00"), "OK\\r\\n\\x00");

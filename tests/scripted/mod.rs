@@ -1,4 +1,4 @@
-//! # Scripted hosts
+//! # Hand driver
 //!
 //! Hosts for tests: each request the coroutine asks must be the next step
 //! of the script, writes checked byte for byte, reads answered with canned

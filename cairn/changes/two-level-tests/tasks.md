@@ -1,0 +1,34 @@
+---
+cairn: tasks
+change: two-level-tests
+---
+
+- [x] Family Q6 ruled (ruling 10, 2026-12-14): the 104 H tests stay in tests/ on the one hand driver of tests/scripted/mod.rs; `send::drive` and `command` stay as the local helpers their rows name
+- [ ] Owner rulings awaited: question 2 (`guard` test shape and the `managesieve_session_open_closing` extraction), question 3 (out-of-step coverage), question 4 (local-server-testing, SCRAM and CRAM-MD5 on Stalwart), question 5 (a failing `Random` in the hand driver), question 6 (TLS on the container)
+- [x] Record the counts per binary before (all features: unit 11, client 20, commands 73, drip 3, exchange 7, logs 1, mechanisms 24, response 13, session 16, doctests 18 and 1 ignored; defaults: unit 11, client 20, commands 73, drip 3, exchange 5, logs 1, mechanisms 23, response 13, session 13)
+- [x] delta.md: ADDED "Two levels", "Logs", "The hand driver"; MODIFIED "Unit tests per coroutine", "Wire-level tests", "Whole exchanges", "Reading cost", "Feature matrix"; REMOVED "Test layout", "The scripted host"
+- [x] src/utils.rs: the seven `#[cfg(any(feature = "client", test))]` are `#[cfg(feature = "client")]`; `quotes_what_fits_and_falls_back_to_a_literal`, `escapes_bytes_for_a_trace_log` and the `QUOTED_MAX` import of the test module gate on `client`
+- [x] U: tests/response.rs (13) moved into the `tests` module of src/rfc5804/response.rs, compiled with no feature; the binary is gone
+- [x] U: the four capability tests of tests/commands.rs moved into src/rfc5804/capability.rs, the four URL and default-port tests of tests/session.rs into src/session.rs, the Debug test of tests/mechanisms.rs into src/rfc5804/authenticate.rs
+- [x] U: src/client/error.rs holds `the_connection_is_lost_out_of_step_or_closed_only` with the rows `ManagesieveAuthenticateError::Rejected` (kept) and `Unverified(Scram(ServerSignatureMismatch))` (lost, `scram`) added, and `a_failed_command_names_itself_and_says_each_level_once` over constructed errors (the twelve command names, GETSCRIPT through `ManagesieveScriptGetError::Command`, AUTHENTICATE's CAPABILITY through `ManagesieveAuthenticateError::Capability`)
+- [ ] P: src/client.rs unit tests of `ManagesieveSession::guard`, in the shape question 2 rules; until then the 12 P rows of tests/client.rs stay on the fake catalogues
+- [ ] P: if question 2 allows it, extract `managesieve_session_open_closing` and test it by hand; add a putscript write failure as an H scenario
+- [x] F rewrites by hand in tests/mechanisms.rs: `scram_runs_its_whole_exchange_and_verifies_the_server` (RFC 7677, server-final in the SASL code) and `scram_refuses_an_exchange_that_ended_before_it_verified_anything`
+- [ ] F: `a_random_module_failing_writes_no_authenticate` stays on the fake until question 5 rules the driver
+- [x] H: the 104 tests stay in tests/commands.rs (69), tests/mechanisms.rs (23) and tests/session.rs (12)
+- [x] G: tests/drip.rs kept as it is; tests/logs.rs drives `managesieve_authenticate`, `managesieve_script_put` and `managesieve_script_check` by hand on `Scripted`, no catalogue, alone in its binary
+- [x] D: deleted exchange.rs `a_rejection_carries_its_response_code_all_the_way_up` (its Display assertion folded into commands.rs `deletescript::deleting_the_active_script_returns_rejected_error`), `an_unsupported_mechanism_is_named_rather_than_skipped` (its Display assertion folded into mechanisms.rs `authenticate::an_unsupported_mechanism_fails_before_writing`), `from_url::a_cleartext_session_opens_end_to_end_when_the_caller_allows_it` and `from_url::a_cleartext_session_refuses_to_send_the_password_by_default` (src/session.rs `urls_map_onto_transports`, session.rs `plain_over_cleartext_is_refused_and_allowed_on_demand`); client.rs `a_scram_opening_draws_its_nonce_from_the_random_module` and `authenticate_draws_an_empty_scram_nonce_from_the_random_module` (mechanisms.rs `authenticate::an_empty_scram_nonce_is_drawn_from_the_host`), `starttls_upgrades_then_reads_the_capabilities_again` (session.rs `starttls_reaches_the_upgrade_then_reads_the_new_capabilities`, src/session.rs `the_default_port_ignores_the_scheme_and_alpn_stays_empty`)
+- [ ] D: client.rs `a_run_dropped_mid_command_loses_the_session` stays until question 3 rules
+- [ ] Delete the fakes: tests/scripted/net.rs, tests/scripted/random.rs, lines 14 and 15 of tests/scripted/mod.rs, `Script::extend`, `Step::Close`, the `Close` arm of `describe`, tests/client.rs and tests/exchange.rs; blocked by the P rows (question 2), the random F row (question 5), the out-of-step D row (question 3) and gap 1
+- [ ] Gap 1: a Stalwart suite (tests/stalwart.sh, tests/stalwart.rs, a `stalwart-tests` CI job) replacing exchange.rs `a_whole_script_lifecycle_runs_over_one_connection` and client.rs `the_async_commands_run_and_are_send`; left for the owner: the repository has no container suite yet, and the async half needs an async net host (family open question, no host serves `ServeAsync<Net, _>`)
+- [ ] Gap 2: STARTTLS and `sieves://` on Stalwart, as question 6 rules
+- [ ] Gap 3: real rejections on Stalwart, with gap 1
+- [ ] Gap 4: SASL interop on Stalwart, as question 4 rules
+- [ ] Gap 5: capability parsing over Stalwart's values, with gap 1
+- [x] Replace the inline-qualified macro and item paths with a `use` and the bare name: `run_traits!` in src/client.rs, `app!` in its doc example, examples/session.rs and the test catalogues, `app_async!` in tests/client.rs, `net_group` in src/coroutine.rs, `set_logger` and `set_max_level` in tests/logs.rs, `SaslCramMd5Creds` in tests/mechanisms.rs
+- [x] Update CONTRIBUTING.md (testing paragraph) and README.md (the line on ./tests); AGENTS.md names no test; CHANGELOG.md untouched (no change a user sees)
+- [x] Gate: `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings`, clippy with the defaults, `cargo test` with no default features, `client`, `client,url`, the defaults and all features, `cargo deny check`; cairn conformance read against CAIRN.md (no cairn/verify.sh)
+- [x] Counts per binary after (all features: unit 35, client 15, commands 69, drip 3, exchange 1, logs 1, mechanisms 25, session 12, doctests 18 and 1 ignored; defaults: unit 32, client 15, commands 69, drip 3, exchange 1, logs 1, mechanisms 24, session 12): the 7 tests gone are the D rows above
+- [x] Fold delta.md into cairn/spec/testing.md
+- [ ] Amend or close local-server-testing as question 4 rules
+- [x] Write cairn/log/2026-12-14-two-level-tests.md; the change stays `active` while owner rows remain

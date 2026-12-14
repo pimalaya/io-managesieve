@@ -1,11 +1,10 @@
 //! # Commands on a catalogue
 //!
 //! The commands of `ManagesieveRun` and `ManagesieveRunAsync` on test
-//! catalogues over the scripted net and random modules: the session opened
-//! from the random module's nonce and its stream closed when the opening
-//! fails, which failures lose the session and how a lost one refuses the
-//! next command unwritten, a run dropped mid-command, the error chain of a
-//! failed command, STARTTLS by hand.
+//! catalogues over the scripted net and random modules: the stream closed
+//! when the opening fails, which failures lose the session and how a lost
+//! one refuses the next command unwritten, a random module failing, a run
+//! dropped mid-command, the async catalogue.
 
 #![cfg(feature = "client")]
 
@@ -20,30 +19,24 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-use io_free::run::Run;
 use io_managesieve::{
     client::{
         ManagesieveRun, ManagesieveRunAsync, ManagesieveSession, error::ManagesieveClientError,
     },
     rfc5804::{
         authenticate::{ManagesieveAuthenticateError, ManagesieveAuthenticateOptions},
-        getscript::ManagesieveScriptGetError,
-        greeting::ManagesieveGreetingGetError,
-        raw::ManagesieveRawError,
-        response::{ManagesieveCompletion, ManagesieveResponseParseError, ManagesieveStatus},
-        starttls::ManagesieveStartTlsError,
+        response::ManagesieveStatus,
     },
     send::{ManagesieveCommandError, ManagesieveCommandFailure, ManagesieveCommandSendError},
     session::{
         ManagesieveSessionOpenError, ManagesieveSessionOpenOptions, ManagesieveSessionTransport,
-        default_alpn, default_port,
     },
 };
-use io_net::{NetAsk, NetError, NetOutOfStep, connect::NetEndpoint};
+use io_net::{NetError, NetOutOfStep, connect::NetEndpoint};
 use io_random::RandomError;
 use io_sasl::{
     mechanism::{Sasl, SaslMechanism},
-    rfc4616::plain::{SaslPlainCreds, SaslPlainError},
+    rfc4616::plain::SaslPlainCreds,
 };
 
 use crate::scripted::{HANDLE, Step, Step::*};
@@ -51,14 +44,18 @@ use crate::scripted::{HANDLE, Step, Step::*};
 const AUTH_PLAIN: &[u8] = b"AUTHENTICATE \"PLAIN\" \"AGFsaWNlAHNlY3JldA==\"\r\n";
 
 mod blocking {
-    io_free::app! {
+    use io_free::app;
+
+    app! {
         net: crate::scripted::net;
         random: crate::scripted::random;
     }
 }
 
 mod futures {
-    io_free::app_async! {
+    use io_free::app_async;
+
+    app_async! {
         net: crate::scripted::net;
         random: crate::scripted::random;
     }
@@ -356,81 +353,6 @@ fn a_refused_opening_closes_its_stream() {
     app.modules.net.done();
 }
 
-/// SCRAM credentials with an empty nonce get one from the catalogue's
-/// random module, base64 encoded, before AUTHENTICATE is written.
-#[cfg(feature = "scram")]
-#[test]
-fn a_scram_opening_draws_its_nonce_from_the_random_module() {
-    use base64::{Engine, engine::general_purpose::STANDARD as base64};
-    use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
-
-    let client_first = base64.encode("n,,n=user,r=AAECAwQFBgcICQoLDA0ODxAR");
-    let auth = format!("AUTHENTICATE \"SCRAM-SHA-256\" \"{client_first}\"\r\n");
-
-    let mut app = blocking::App::new(&());
-    app.modules.net.script([
-        Connect(tcp()),
-        Read(b"\"SASL\" \"SCRAM-SHA-256\"\r\nOK\r\n"),
-        Write(auth.leak().as_bytes()),
-        Read(b"NO \"denied\"\r\n"),
-        Close(HANDLE),
-    ]);
-
-    let creds = SaslScramCreds {
-        username: String::from("user"),
-        password: String::from("pencil").into(),
-        nonce: Vec::new(),
-        channel_binding: SaslGs2ChannelBinding::Unsupported,
-    };
-
-    let sasl = Some(Sasl::ScramSha256(creds));
-    let opened = app.managesieve_session_open(&localhost(), sasl, Default::default());
-    let err = opened.unwrap_err();
-
-    assert!(!err.is_connection_lost(), "{err:?}");
-    assert_eq!(app.modules.random.asked, [18]);
-    app.modules.net.done();
-}
-
-/// The same, run by `managesieve_authenticate` on a session opened
-/// without credentials.
-#[cfg(feature = "scram")]
-#[test]
-fn authenticate_draws_an_empty_scram_nonce_from_the_random_module() {
-    use base64::{Engine, engine::general_purpose::STANDARD as base64};
-    use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
-
-    let client_first = base64.encode("n,,n=user,r=AAECAwQFBgcICQoLDA0ODxAR");
-    let auth = format!("AUTHENTICATE \"SCRAM-SHA-256\" \"{client_first}\"\r\n");
-
-    let mut app = blocking::App::new(&());
-    app.modules.net.script([
-        Connect(tcp()),
-        Read(b"\"SASL\" \"SCRAM-SHA-256\"\r\nOK\r\n"),
-        Write(auth.leak().as_bytes()),
-        Read(b"NO \"denied\"\r\n"),
-    ]);
-
-    let opened = app.managesieve_session_open(&localhost(), None, Default::default());
-    let (mut session, _) = opened.unwrap();
-
-    let creds = SaslScramCreds {
-        username: String::from("user"),
-        password: String::from("pencil").into(),
-        nonce: Vec::new(),
-        channel_binding: SaslGs2ChannelBinding::Unsupported,
-    };
-    let opts = ManagesieveAuthenticateOptions {
-        initial_response: true,
-        ..Default::default()
-    };
-    let authenticated = app.managesieve_authenticate(&mut session, Sasl::ScramSha256(creds), opts);
-
-    assert!(authenticated.is_err(), "{authenticated:?}");
-    assert_eq!(app.modules.random.asked, [18]);
-    app.modules.net.done();
-}
-
 /// A random module failing fails the SCRAM exchange before AUTHENTICATE
 /// is written: the opening fails and closes its stream.
 #[cfg(feature = "scram")]
@@ -589,262 +511,6 @@ fn a_run_dropped_mid_command_loses_the_session() {
         "{again:?}"
     );
     app.modules.net.done();
-}
-
-/// Which failures leave the stream out of step or end the session,
-/// whichever command they reached, and which leave it between two
-/// responses of a session still open.
-#[test]
-fn the_connection_is_lost_out_of_step_or_closed_only() {
-    let noop = |failure| {
-        ManagesieveClientError::from(ManagesieveCommandError {
-            command: "NOOP",
-            failure,
-        })
-    };
-    let send = |err| noop(ManagesieveCommandFailure::Send(err));
-    let plain = || ManagesieveAuthenticateError::Plain(SaslPlainError::UnexpectedChallenge);
-    let cancel = ManagesieveAuthenticateError::CancelFailed {
-        failure: Box::new(plain()),
-        cause: ManagesieveCommandSendError::Eof,
-    };
-    let parse = ManagesieveResponseParseError::UnterminatedQuoted;
-    let completion = |status| ManagesieveCompletion {
-        status,
-        code: None,
-        text: None,
-    };
-
-    for err in [
-        send(ManagesieveCommandSendError::Eof),
-        send(ManagesieveCommandSendError::ResponseTooLarge),
-        send(ManagesieveCommandSendError::ParseResponse(parse)),
-        send(ManagesieveCommandSendError::Net(NetError::TimedOut)),
-        send(ManagesieveCommandSendError::Net(NetError::failed(
-            NetOutOfStep,
-        ))),
-        ManagesieveClientError::from(cancel),
-        ManagesieveClientError::from(ManagesieveAuthenticateError::InvalidChallenge),
-        ManagesieveClientError::from(ManagesieveSessionOpenError::from(
-            ManagesieveAuthenticateError::Capability(ManagesieveCommandError {
-                command: "CAPABILITY",
-                failure: ManagesieveCommandFailure::Send(ManagesieveCommandSendError::Eof),
-            }),
-        )),
-        ManagesieveClientError::from(ManagesieveStartTlsError::Injection),
-        ManagesieveClientError::from(ManagesieveGreetingGetError::Injection),
-        ManagesieveClientError::from(ManagesieveSessionOpenError::Net(NetError::Interrupted)),
-        ManagesieveClientError::ConnectionLost,
-        noop(ManagesieveCommandFailure::Rejected(completion(
-            ManagesieveStatus::Bye,
-        ))),
-        ManagesieveClientError::from(ManagesieveGreetingGetError::Send(
-            ManagesieveCommandSendError::Eof,
-        )),
-        ManagesieveClientError::from(ManagesieveStartTlsError::Send(
-            ManagesieveCommandSendError::Eof,
-        )),
-        ManagesieveClientError::from(ManagesieveRawError::Send(ManagesieveCommandSendError::Eof)),
-    ] {
-        assert!(err.is_connection_lost(), "{err:?}");
-    }
-
-    for err in [
-        noop(ManagesieveCommandFailure::Rejected(completion(
-            ManagesieveStatus::No,
-        ))),
-        ManagesieveClientError::from(plain()),
-        ManagesieveClientError::from(ManagesieveAuthenticateError::UnexpectedOk),
-        ManagesieveClientError::from(ManagesieveAuthenticateError::UnsupportedMechanism(
-            SaslMechanism::Gssapi,
-        )),
-        ManagesieveClientError::from(ManagesieveSessionOpenError::StartTlsUnsupported),
-        ManagesieveClientError::from(ManagesieveGreetingGetError::Rejected(completion(
-            ManagesieveStatus::No,
-        ))),
-        ManagesieveClientError::from(ManagesieveStartTlsError::Rejected(completion(
-            ManagesieveStatus::No,
-        ))),
-        ManagesieveClientError::from(ManagesieveScriptGetError::MissingScript),
-        ManagesieveClientError::from(ManagesieveSessionOpenError::StartTlsOverTls),
-        ManagesieveClientError::from(ManagesieveSessionOpenError::StartTlsOverUnix),
-        ManagesieveClientError::from(ManagesieveSessionOpenError::CleartextAuth(
-            SaslMechanism::Plain,
-        )),
-        ManagesieveClientError::from(ManagesieveAuthenticateError::Random(
-            RandomError::Unavailable,
-        )),
-    ] {
-        assert!(!err.is_connection_lost(), "{err:?}");
-    }
-}
-
-/// Every command with no failure of its own, GETSCRIPT and the
-/// capabilities AUTHENTICATE reads back, each refused with a NO, ended by
-/// a BYE, then failing on its read: the failure names its command, says
-/// each level of its chain once, and loses the connection on the BYE and
-/// on the failed read only.
-#[test]
-fn a_failed_command_names_itself_and_says_each_level_once() {
-    const COMMANDS: [&str; 13] = [
-        "CAPABILITY",
-        "CAPABILITY",
-        "LOGOUT",
-        "NOOP",
-        "UNAUTHENTICATE",
-        "HAVESPACE",
-        "LISTSCRIPTS",
-        "GETSCRIPT",
-        "PUTSCRIPT",
-        "CHECKSCRIPT",
-        "SETACTIVE",
-        "DELETESCRIPT",
-        "RENAMESCRIPT",
-    ];
-
-    let fail = |answer: Step<'static>| {
-        let (mut app, _) = open([
-            Write(b"CAPABILITY\r\n"),
-            answer.clone(),
-            Write(AUTH_PLAIN),
-            Read(b"OK\r\n"),
-            Write(b"CAPABILITY\r\n"),
-            answer.clone(),
-            Write(b"LOGOUT\r\n"),
-            answer.clone(),
-            Write(b"NOOP\r\n"),
-            answer.clone(),
-            Write(b"UNAUTHENTICATE\r\n"),
-            answer.clone(),
-            Write(b"HAVESPACE \"main\" 1\r\n"),
-            answer.clone(),
-            Write(b"LISTSCRIPTS\r\n"),
-            answer.clone(),
-            Write(b"GETSCRIPT \"main\"\r\n"),
-            answer.clone(),
-            Write(b"PUTSCRIPT \"main\" {1+}\r\n#\r\n"),
-            answer.clone(),
-            Write(b"CHECKSCRIPT {1+}\r\n#\r\n"),
-            answer.clone(),
-            Write(b"SETACTIVE \"main\"\r\n"),
-            answer.clone(),
-            Write(b"DELETESCRIPT \"main\"\r\n"),
-            answer.clone(),
-            Write(b"RENAMESCRIPT \"main\" \"old\"\r\n"),
-            answer,
-        ]);
-
-        let refresh = ManagesieveAuthenticateOptions {
-            ensure_capabilities: true,
-            ..inline()
-        };
-
-        let errs = [
-            app.managesieve_capability_get(&mut fresh()).unwrap_err(),
-            app.managesieve_authenticate(&mut fresh(), plain(), refresh)
-                .unwrap_err(),
-            app.managesieve_logout(&mut fresh()).unwrap_err(),
-            app.managesieve_noop(&mut fresh(), None).unwrap_err(),
-            app.managesieve_unauthenticate(&mut fresh()).unwrap_err(),
-            app.managesieve_have_space(&mut fresh(), "main", 1)
-                .unwrap_err(),
-            app.managesieve_script_list(&mut fresh()).unwrap_err(),
-            app.managesieve_script_get(&mut fresh(), "main")
-                .unwrap_err(),
-            app.managesieve_script_put(&mut fresh(), "main", b"#")
-                .unwrap_err(),
-            app.managesieve_script_check(&mut fresh(), b"#")
-                .unwrap_err(),
-            app.managesieve_script_activate(&mut fresh(), Some("main"))
-                .unwrap_err(),
-            app.managesieve_script_delete(&mut fresh(), "main")
-                .unwrap_err(),
-            app.managesieve_script_rename(&mut fresh(), "main", "old")
-                .unwrap_err(),
-        ];
-        app.modules.net.done();
-
-        errs
-    };
-
-    let cases: [(Step<'static>, &[&str], bool); 3] = [
-        (
-            Read(b"NO (ACTIVE) \"in use\"\r\n"),
-            &[": NO (ACTIVE) in use"],
-            false,
-        ),
-        (
-            Read(b"BYE \"shutting down\"\r\n"),
-            &[": BYE shutting down"],
-            true,
-        ),
-        (
-            Fail(NetError::TimedOut),
-            &[
-                "",
-                "ManageSieve command failed",
-                "Network request timed out",
-            ],
-            true,
-        ),
-    ];
-
-    for (answer, levels, lost) in cases {
-        for (err, command) in fail(answer).iter().zip(COMMANDS) {
-            let mut expected = vec![format!("ManageSieve {command} failed{}", levels[0])];
-            expected.extend(levels[1..].iter().map(ToString::to_string));
-
-            let mut chain = Vec::new();
-            let mut level: Option<&dyn Error> = Some(err);
-
-            while let Some(err) = level {
-                chain.push(err.to_string());
-                level = err.source();
-            }
-
-            assert_eq!(chain, expected);
-            assert_eq!(err.is_connection_lost(), lost, "{err:?}");
-        }
-    }
-}
-
-/// The path the client module documents: STARTTLS, the upgrade run
-/// through the session's guard under the same handle, then the
-/// capabilities read again over TLS, as a server sends them, before the
-/// next command.
-#[test]
-fn starttls_upgrades_then_reads_the_capabilities_again() {
-    let (mut app, mut session) = open([
-        Write(b"STARTTLS\r\n"),
-        Read(b"OK\r\n"),
-        TlsUpgrade("localhost", &[]),
-        Read(b"\"SASL\" \"PLAIN\"\r\nOK\r\n"),
-        Write(b"UNAUTHENTICATE\r\n"),
-        Read(b"OK\r\n"),
-    ]);
-
-    app.managesieve_start_tls(&mut session).unwrap();
-
-    let handle = session.handle;
-    let session_ref = &mut session;
-
-    app.run(move |io| {
-        session_ref.guard(async move {
-            let upgrade = io.tls_upgrade(handle, String::from("localhost"), Vec::new());
-            upgrade.await.map_err(ManagesieveSessionOpenError::from)
-        })
-    })
-    .unwrap();
-
-    let capabilities = app.managesieve_greeting_get(&mut session).unwrap();
-    assert_eq!(capabilities.sasl(), ["PLAIN"]);
-    assert!(!capabilities.starttls());
-
-    app.managesieve_unauthenticate(&mut session).unwrap();
-    app.modules.net.done();
-
-    assert!(default_alpn().is_empty());
-    assert_eq!(default_port("sieve"), 4190);
 }
 
 /// A session opens and runs its commands on an asynchronous catalogue as

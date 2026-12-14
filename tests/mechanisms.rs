@@ -216,6 +216,8 @@ mod authenticate {
         },
         send::{ManagesieveCommandSendError, managesieve_response_read},
     };
+    #[cfg(feature = "cram-md5")]
+    use io_sasl::rfc2195::cram_md5::SaslCramMd5Creds;
     use io_sasl::{
         login::SaslLoginCreds,
         mechanism::{Sasl, SaslMechanism},
@@ -323,7 +325,7 @@ mod authenticate {
     #[cfg(feature = "cram-md5")]
     #[test]
     fn cram_md5_refuses_an_ok_before_its_challenge() {
-        let creds = io_sasl::rfc2195::cram_md5::SaslCramMd5Creds {
+        let creds = SaslCramMd5Creds {
             username: String::from("alice"),
             secret: SecretString::from("secret"),
         };
@@ -572,19 +574,6 @@ mod authenticate {
     }
 
     #[test]
-    fn the_command_keeps_its_initial_response_out_of_debug() {
-        let cmd = ManagesieveAuthenticateCommand {
-            mechanism: SaslMechanism::Plain,
-            initial_response: Some(b"\0alice\0secret".to_vec().into()),
-        };
-
-        let debug = format!("{cmd:?}");
-        let secret = format!("{:?}", b"secret");
-
-        assert!(!debug.contains(secret.trim_matches(['[', ']'])), "{debug}");
-    }
-
-    #[test]
     fn an_unsupported_mechanism_fails_before_writing() {
         let creds = SaslGssapiCreds {
             token: b"token".to_vec(),
@@ -595,6 +584,82 @@ mod authenticate {
             err,
             ManagesieveAuthenticateError::UnsupportedMechanism(SaslMechanism::Gssapi)
         ));
+        assert_eq!(
+            err.to_string(),
+            "ManageSieve AUTHENTICATE failed: GSSAPI mechanism is not supported by this crate"
+        );
+    }
+
+    /// The exchange published in RFC 7677 section 3, base64 as
+    /// ManageSieve carries it. The server-final rides in the SASL response
+    /// code, the round trip RFC 5804 section 2.1 lets a server save, and a
+    /// mutual mechanism still has to be given it before the exchange is
+    /// closed.
+    #[cfg(feature = "scram")]
+    #[test]
+    fn scram_runs_its_whole_exchange_and_verifies_the_server() {
+        use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
+
+        const CLIENT_FIRST: &str = "biwsbj11c2VyLHI9ck9wck5HZndFYmVSV2diTkVrcU8=";
+        const SERVER_FIRST: &str = "cj1yT3ByTkdmd0ViZVJXZ2JORWtxTyVodllEcFdVYTJSYVRDQWZ1eEZJbGopaE5sRiRrMCxzPVcyMlphSjBTTlk3c29Fc1VFamI2Z1E9PSxpPTQwOTY=";
+        const CLIENT_FINAL: &str = "Yz1iaXdzLHI9ck9wck5HZndFYmVSV2diTkVrcU8laHZZRHBXVWEyUmFUQ0FmdXhGSWxqKWhObEYkazAscD1kSHpiWmFwV0lrNGpVaE4rVXRlOXl0YWc5empmTUhnc3FtbWl6N0FuZFZRPQ==";
+        const SERVER_FINAL: &str =
+            "dj02cnJpVFJCaTIzV3BSUi93dHVwK21NaFVaVW4vZEI1bkxUSlJzamw5NUc0PQ==";
+
+        let creds = SaslScramCreds {
+            username: String::from("user"),
+            password: SecretString::from("pencil"),
+            nonce: b"rOprNGfwEbeRWgbNEkqO".to_vec(),
+            channel_binding: SaslGs2ChannelBinding::Unsupported,
+        };
+
+        let client_first = format!("AUTHENTICATE \"SCRAM-SHA-256\" \"{CLIENT_FIRST}\"\r\n");
+        let server_first = format!("\"{SERVER_FIRST}\"\r\n");
+        let client_final = format!("\"{CLIENT_FINAL}\"\r\n");
+        let ok = format!("OK (SASL \"{SERVER_FINAL}\")\r\n");
+
+        let steps = [
+            Write(client_first.as_bytes()),
+            Read(server_first.as_bytes()),
+            Write(client_final.as_bytes()),
+            Read(ok.as_bytes()),
+        ];
+
+        script(auth(Sasl::ScramSha256(creds), inline()), &steps).unwrap();
+    }
+
+    /// A success reply cannot stand in for a proof the server never gave,
+    /// which is the whole point of mutual authentication.
+    #[cfg(feature = "scram")]
+    #[test]
+    fn scram_refuses_an_exchange_that_ended_before_it_verified_anything() {
+        use io_sasl::{rfc5801::SaslGs2ChannelBinding, rfc5802::SaslScramCreds};
+
+        const CLIENT_FIRST: &str = "biwsbj11c2VyLHI9ck9wck5HZndFYmVSV2diTkVrcU8=";
+
+        let creds = SaslScramCreds {
+            username: String::from("user"),
+            password: SecretString::from("pencil"),
+            nonce: b"rOprNGfwEbeRWgbNEkqO".to_vec(),
+            channel_binding: SaslGs2ChannelBinding::Unsupported,
+        };
+
+        let client_first = format!("AUTHENTICATE \"SCRAM-SHA-256\" \"{CLIENT_FIRST}\"\r\n");
+        let steps = [
+            Write(client_first.as_bytes()),
+            Read(b"OK \"Logged in.\"\r\n"),
+        ];
+        let err = script(auth(Sasl::ScramSha256(creds), inline()), &steps).unwrap_err();
+
+        let mut level: Option<&dyn Error> = Some(&err);
+        let mut named = false;
+
+        while let Some(err) = level {
+            named |= err.to_string().contains("server signature");
+            level = err.source();
+        }
+
+        assert!(named, "{err:?}");
     }
 
     /// Each SCRAM profile given an empty client nonce draws one from the
