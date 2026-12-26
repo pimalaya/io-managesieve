@@ -6,8 +6,8 @@ Sieve is the language a mail server runs to file, forward and answer incoming ma
 
 This library is composed of 2 layers, both no_std, behind the `client` feature (enabled by default):
 
-- Low-level **I/O-free** coroutines on [io-free](https://github.com/pimalaya/io-free) and the requests of [io-net](https://github.com/pimalaya/io-net) and [io-random](https://github.com/pimalaya/io-random): `async fn`s containing the whole ManageSieve logic, run by any host, blocking or async
-- High-level **commands**: `ManagesieveRun` and `ManagesieveRunAsync`, io-free's runners extended with the ManageSieve commands, called on the application's `app!` catalogue; the sockets, TLS, proxy, deadlines and the random bytes of the SCRAM nonce belong to its net and random modules ([io-net-std](https://github.com/pimalaya/io-net-std) and [io-random-std](https://github.com/pimalaya/io-random-std) ship them)
+- Low-level **I/O-free** coroutines on [io-free](https://github.com/io-free/io-free) and the requests of [io-net](https://github.com/io-free/io-net) and [io-random](https://github.com/io-free/io-random): `async fn`s containing the whole ManageSieve logic, run by any host, blocking or async
+- High-level **commands**: `ManagesieveRun` and `ManagesieveRunAsync`, io-free's runners extended with the ManageSieve commands, called on the application's `app!` catalogue; the sockets, TLS, proxy, deadlines and the random bytes of the SCRAM nonce belong to its net and random modules ([io-net-std](https://github.com/io-free/io-net-std) and [io-random-std](https://github.com/io-free/io-random-std) ship them)
 
 ## Table of contents
 
@@ -45,7 +45,7 @@ This library is composed of 2 layers, both no_std, behind the `client` feature (
 | [4422] | The SASL exchange the AUTHENTICATE command frames, including the initial response that saves a round trip                 |
 | [5228] | Nothing: Sieve is the language the server compiles, and this library never parses it                                       |
 
-Authentication mechanisms come from [io-sasl](https://github.com/pimalaya/io-sasl), which computes what each one sends while this library carries it. The two Kerberos mechanisms are refused by name: their exchange answers with what the caller's own security context produced, which needs a vocabulary this library does not have.
+Authentication mechanisms come from [io-sasl](https://github.com/io-free/io-sasl), which computes what each one sends while this library carries it. The two Kerberos mechanisms are refused by name: their exchange answers with what the caller's own security context produced, which needs a vocabulary this library does not have.
 
 The `sieve://` URL scheme of RFC 5804 section 3 is read for the server it names. `sieves://` names the deployments listening for a TLS handshake straight away: RFC 5804 registers no scheme and no port for those, yet the PACC discovery draft resolves ManageSieve at 4190 under implicit TLS, so the scheme is carried rather than refused.
 

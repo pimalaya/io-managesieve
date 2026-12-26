@@ -81,4 +81,4 @@ Sieve itself. This library never parses a script: the server compiles it and rep
 
 Authentication payloads. io-sasl computes what a mechanism sends and checks what it receives; this crate carries the bytes, base64-encodes them and frames them. A mismatched server signature is io-sasl's failure, a challenge arriving where the grammar has none is this crate's.
 
-Sockets, TLS, proxies and deadlines. The application's catalogue holds them, in its net module ([io-net-std](https://github.com/pimalaya/io-net-std) is one). The coroutines name a transport and never touch one.
+Sockets, TLS, proxies and deadlines. The application's catalogue holds them, in its net module ([io-net-std](https://github.com/io-free/io-net-std) is one). The coroutines name a transport and never touch one.
