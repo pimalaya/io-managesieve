@@ -1,3 +1,5 @@
+//! # PUTSCRIPT
+//!
 //! The PUTSCRIPT command, uploading one script ([RFC 5804 section
 //! 2.6]).
 //!
@@ -16,59 +18,72 @@
 //!
 //! # Example
 //!
+//! The stream must be ready: connected, TLS negotiated, the greeting read
+//! and the session authenticated.
+//!
 //! ```rust,no_run
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{
+//!     buffer::{Handle, ReadBuffer},
+//!     io::Io,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_managesieve::{
-//!     coroutine::{ManagesieveCoroutine, ManagesieveCoroutineState, ManagesieveYield},
-//!     rfc5804::putscript::ManagesieveScriptPut,
+//!     coroutine::{Managesieve, ManagesieveOutput, ManagesieveYield},
+//!     rfc5804::putscript::managesieve_script_put,
+//!     send::MAX_RESPONSE,
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetReadParams, NetWriteParams, NetYield};
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, authenticated)
 //! let mut stream = TcpStream::connect("localhost:4190").unwrap();
 //!
-//! let mut buf = [0u8; 4096];
-//!
+//! let io = Io::<Managesieve>::new();
 //! let script = b"require [\"fileinto\"];\n";
-//! let mut coroutine = ManagesieveScriptPut::new("main", script);
-//! let mut arg = None;
+//! let put = managesieve_script_put(io, Handle(0), "main", script);
+//! let coroutine = pin!(put);
+//! let buffer = ReadBuffer::new(4096, 2 * MAX_RESPONSE);
+//! let mut pump = Pump::<Managesieve, _, _>::new(coroutine, buffer);
 //!
 //! let warnings = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ManagesieveCoroutineState::Complete(Ok(warnings)) => break warnings,
-//!         ManagesieveCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//!     match pump.resume() {
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ManagesieveYield::Net(NetYield::Write(NetWriteParams { bytes, .. })) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 let written = NetOutput::Write(Ok(()));
+//!                 answer.reply(ManagesieveOutput::Net(written));
+//!             }
+//!             ManagesieveYield::Net(NetYield::Read(NetReadParams { handle, .. })) => {
+//!                 let spare = answer.spare(handle).unwrap();
+//!                 let n = stream.read(spare).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("a command only reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output.unwrap(),
 //!     }
 //! };
 //!
-//! if let Some(warnings) = warnings {
-//!     println!("{warnings}");
-//! }
+//! println!("{warnings:?}");
 //! ```
-
-use core::fmt;
 
 use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
 
+use io_free::{buffer::Handle, io::Io};
 use log::debug;
-use thiserror::Error;
 
 use crate::{
-    coroutine::*,
-    managesieve_try,
-    rfc5804::response::ManagesieveCompletion,
+    coroutine::ManagesieveIo,
     send::*,
     utils::{literal, string},
 };
@@ -96,168 +111,24 @@ impl From<ManagesieveScriptPutCommand> for Vec<u8> {
     }
 }
 
-/// Failure causes during the ManageSieve PUTSCRIPT exchange.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
-pub enum ManagesieveScriptPutError {
-    /// The server refused the script, whether for a syntax error or a
-    /// quota.
-    #[error("ManageSieve PUTSCRIPT failed: {0}")]
-    Rejected(ManagesieveCompletion),
-    /// The underlying command exchange failed.
-    #[error("ManageSieve PUTSCRIPT failed: {0}")]
-    Send(#[from] ManagesieveCommandSendError),
-}
-
-/// I/O-free ManageSieve PUTSCRIPT coroutine.
-pub struct ManagesieveScriptPut {
-    state: State,
-}
-
-impl ManagesieveScriptPut {
-    /// Builds a PUTSCRIPT coroutine storing `script` under `name`.
-    pub fn new(name: impl AsRef<str>, script: impl AsRef<[u8]>) -> Self {
-        let cmd = ManagesieveScriptPutCommand {
-            name: name.as_ref().to_string(),
-            script: script.as_ref().to_vec(),
-        };
-
-        Self {
-            state: State::Send(ManagesieveCommandSend::new(cmd)),
-        }
-    }
-}
-
-impl ManagesieveCoroutine for ManagesieveScriptPut {
-    type Yield = ManagesieveYield;
-    type Return = Result<Option<String>, ManagesieveScriptPutError>;
-
-    fn resume(
-        &mut self,
-        arg: Option<&[u8]>,
-    ) -> ManagesieveCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = managesieve_try!(send, arg);
-
-                match out.response.into_result() {
-                    Ok(response) => {
-                        let warnings = response.completion.warnings().map(str::to_string);
-                        debug!("script stored");
-
-                        ManagesieveCoroutineState::Complete(Ok(warnings))
-                    }
-                    Err(completion) => {
-                        let err = ManagesieveScriptPutError::Rejected(completion);
-                        ManagesieveCoroutineState::Complete(Err(err))
-                    }
-                }
-            }
-        }
-    }
-}
-
-enum State {
-    Send(ManagesieveCommandSend<ManagesieveScriptPutCommand>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send putscript"),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::{
-        string::{String, ToString},
-        vec::Vec,
+/// Sends `PUTSCRIPT`, storing `script` under `name`, and returns the
+/// warning text the server attached to the accepted script, if any.
+///
+/// A NO refuses the script, whether for a syntax error or a quota.
+pub async fn managesieve_script_put<V: ManagesieveIo>(
+    io: Io<V>,
+    handle: Handle,
+    name: &str,
+    script: &[u8],
+) -> Result<Option<String>, ManagesieveCommandError> {
+    let cmd = ManagesieveScriptPutCommand {
+        name: name.to_string(),
+        script: script.to_vec(),
     };
 
-    use crate::rfc5804::putscript::*;
+    debug!("send putscript");
+    let response = managesieve_send_ok(io, handle, "PUTSCRIPT", cmd).await?;
 
-    #[test]
-    fn success_returns_no_warning() {
-        let mut put = ManagesieveScriptPut::new("main", b"require [\"fileinto\"];\n");
-
-        let bytes = expect_wants_write(&mut put, None);
-        assert_eq!(
-            bytes,
-            b"PUTSCRIPT \"main\" {22+}\r\nrequire [\"fileinto\"];\n\r\n"
-        );
-
-        expect_wants_read(&mut put);
-        assert_eq!(expect_complete_ok(&mut put, b"OK\r\n"), None);
-    }
-
-    #[test]
-    fn success_with_warnings_returns_their_text() {
-        let mut put = ManagesieveScriptPut::new("main", b"redirect \"a@b\";\n");
-        expect_wants_write(&mut put, None);
-        expect_wants_read(&mut put);
-
-        let reply = b"OK (WARNINGS) \"line 8: redirect limit is 2\"\r\n";
-        let warnings = expect_complete_ok(&mut put, reply);
-
-        assert_eq!(warnings.unwrap(), "line 8: redirect limit is 2");
-    }
-
-    #[test]
-    fn a_syntax_error_returns_rejected_error() {
-        let mut put = ManagesieveScriptPut::new("foo", b"InvalidSieveCommand\n");
-        expect_wants_write(&mut put, None);
-        expect_wants_read(&mut put);
-
-        let err = expect_complete_err(&mut put, b"NO \"line 2: Syntax error\"\r\n");
-        let ManagesieveScriptPutError::Rejected(completion) = err else {
-            panic!("expected Rejected, got {err:?}");
-        };
-
-        assert_eq!(completion.to_string(), "NO line 2: Syntax error");
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let mut put = ManagesieveScriptPut::new("main", b"");
-        expect_wants_write(&mut put, None);
-        expect_wants_read(&mut put);
-
-        let err = expect_complete_err(&mut put, b"");
-        assert!(matches!(
-            err,
-            ManagesieveScriptPutError::Send(ManagesieveCommandSendError::Eof)
-        ));
-    }
-
-    fn expect_wants_write(cor: &mut ManagesieveScriptPut, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ManagesieveScriptPut) {
-        match cor.resume(None) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut ManagesieveScriptPut, reply: &[u8]) -> Option<String> {
-        match cor.resume(Some(reply)) {
-            ManagesieveCoroutineState::Complete(Ok(warnings)) => warnings,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ManagesieveScriptPut,
-        reply: &[u8],
-    ) -> ManagesieveScriptPutError {
-        match cor.resume(Some(reply)) {
-            ManagesieveCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
+    debug!("script stored");
+    Ok(response.completion.warnings().map(str::to_string))
 }

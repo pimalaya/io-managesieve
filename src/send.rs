@@ -1,331 +1,357 @@
-//! The two base coroutines every command in this crate is built from:
-//! read one response, and write one command then read its response.
+//! # Command exchange
 //!
-//! [`ManagesieveResponseRead`] owns the read side alone, because the
-//! greeting and the capability refresh following a TLS upgrade arrive
-//! unprompted: nothing is written first, and a coroutine that insisted
-//! on writing could not read them. [`ManagesieveCommandSend`] is that
-//! coroutine with a write in front of it, which is every other command.
+//! The command exchange every coroutine of this crate runs on: read one
+//! response, or write one command then read its response.
 //!
-//! Both complete on [`ManagesieveResponseReadOk`], which carries the
-//! parsed response and whatever arrived past it. The protocol answers
-//! one command with exactly one response, so trailing bytes are always
-//! a violation; STARTTLS is where acting on them matters, and
-//! [`crate::rfc5804::starttls`] is what acts.
+//! [`managesieve_response_read`] owns the read side alone, because the
+//! greeting and the capabilities following a TLS upgrade arrive
+//! unprompted: nothing is written first. [`managesieve_send`] is that
+//! read with a write in front of it, which is every other command but
+//! AUTHENTICATE, whose exchange reads a line at a time to answer each
+//! challenge before the response is over.
+//!
+//! A command with no failure of its own fails with
+//! [`ManagesieveCommandError`], which names it and holds either the NO or
+//! BYE that refused it, or the exchange that failed.
+//!
+//! Responses are framed in the host's read buffer and consumed one
+//! logical line at a time, so the bytes past a completion stay unread for
+//! the next exchange on the stream. The protocol answers one command
+//! with exactly one response, so the lines already read when a command
+//! is about to be written answer nothing: they are skipped, but for a BYE
+//! closing the session, which ends the command unwritten. The greeting
+//! and STARTTLS refuse unread bytes past their response (see
+//! [`crate::rfc5804::greeting`] and [`crate::rfc5804::starttls`]).
+//!
+//! ManageSieve has no tags: a command failing after its write, on a
+//! network failure, the end of the stream, a line that does not parse or
+//! a response too large, leaves the rest of its response on the wire,
+//! which would answer the next command. A host runs no command on that
+//! stream again, nor on one whose session a BYE closed:
+//! `ManagesieveClientError::is_connection_lost` (client feature) tells
+//! both.
 
-use core::{marker::PhantomData, mem};
+use core::{error::Error, fmt};
 
 use alloc::vec::Vec;
 
+use io_free::{buffer::Handle, io::Io};
+use io_net::{NetAsk, NetError};
 use log::{debug, trace};
-use thiserror::Error;
 
 use crate::{
-    coroutine::*,
+    coroutine::ManagesieveIo,
     rfc5804::response::{
-        LineBuffer, MAX_LITERAL, ManagesieveDataLine, ManagesieveLine, ManagesieveResponse,
-        ManagesieveResponseParseError,
+        MAX_LITERAL, ManagesieveCompletion, ManagesieveLine, ManagesieveResponse,
+        ManagesieveResponseParseError, ManagesieveStatus,
     },
-    utils::escape_byte_string,
+    utils::{LineScan, escape_byte_string, scan_line},
 };
 
 /// The bytes a single response may occupy before this crate gives up.
 ///
 /// A response is a literal at most, plus the lines framing it. The
-/// ceiling turns a server that never sends a CRLF into a parse error
-/// rather than an allocation that grows until the process dies.
+/// ceiling turns a server that never sends a CRLF into a failure rather
+/// than an allocation that grows until the process dies. A response
+/// longer than it fails whatever reads bring it: once its bytes reach it
+/// before its completion, without reading on, so a host whose read buffer
+/// holds that many bytes never refuses a read first, and when its
+/// completion ends past it.
 pub const MAX_RESPONSE: usize = MAX_LITERAL + 1024 * 1024;
 
-/// Failure causes raised by the two base coroutines.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
+/// Failure causes raised by the command exchange.
+#[derive(Clone, Debug)]
 pub enum ManagesieveCommandSendError {
     /// The stream reached EOF before a complete response arrived.
-    #[error("Reached unexpected EOF on ManageSieve stream")]
     Eof,
     /// The server sent more bytes than a single response may occupy.
-    #[error("ManageSieve response exceeds {MAX_RESPONSE} bytes")]
     ResponseTooLarge,
     /// The bytes read could not be parsed as a ManageSieve response.
-    #[error(transparent)]
-    ParseResponse(#[from] ManagesieveResponseParseError),
-}
-
-/// Successful output of the two base coroutines.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ManagesieveResponseReadOk {
-    /// The parsed response.
-    pub response: ManagesieveResponse,
-    /// Whatever the server sent past the completion line.
+    ParseResponse(ManagesieveResponseParseError),
+    /// The host failed a network request.
     ///
-    /// A non-empty value is a protocol violation, and before a TLS
-    /// upgrade it is an injection: the bytes would be replayed inside
-    /// the session the upgrade is about to open.
-    pub trailing: Vec<u8>,
+    /// The stream is then mid-exchange, an interruption included: close
+    /// it.
+    Net(NetError),
 }
 
-/// I/O-free coroutine reading one ManageSieve response.
-pub struct ManagesieveResponseRead {
-    wants_read: bool,
-    lines: LineBuffer,
-    data: Vec<ManagesieveDataLine>,
-    /// The bytes read so far, whole lines included.
-    len: usize,
-}
-
-impl ManagesieveResponseRead {
-    /// Creates the coroutine.
-    pub fn new() -> Self {
-        Self {
-            wants_read: false,
-            lines: LineBuffer::default(),
-            data: Vec::new(),
-            len: 0,
+impl fmt::Display for ManagesieveCommandSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Eof => f.write_str("Reached unexpected EOF on ManageSieve stream"),
+            Self::ResponseTooLarge => {
+                write!(f, "ManageSieve response exceeds {MAX_RESPONSE} bytes")
+            }
+            Self::ParseResponse(err) => fmt::Display::fmt(err, f),
+            Self::Net(_) => f.write_str("ManageSieve command failed"),
         }
     }
 }
 
-impl Default for ManagesieveResponseRead {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ManagesieveCoroutine for ManagesieveResponseRead {
-    type Yield = ManagesieveYield;
-    type Return = Result<ManagesieveResponseReadOk, ManagesieveCommandSendError>;
-
-    fn resume(
-        &mut self,
-        mut arg: Option<&[u8]>,
-    ) -> ManagesieveCoroutineState<Self::Yield, Self::Return> {
-        loop {
-            if mem::take(&mut self.wants_read) {
-                return ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead);
-            }
-
-            match arg.take() {
-                Some(&[]) => {
-                    let err = ManagesieveCommandSendError::Eof;
-                    return ManagesieveCoroutineState::Complete(Err(err));
-                }
-                Some(data) => {
-                    trace!("read bytes: {}", escape_byte_string(data));
-                    self.lines.push(data);
-                    self.len += data.len();
-                }
-                None => {
-                    self.wants_read = true;
-                    continue;
-                }
-            }
-
-            let completion = loop {
-                match self.lines.take_line() {
-                    Ok(Some(ManagesieveLine::Data(line))) => self.data.push(line),
-                    Ok(Some(ManagesieveLine::Completion(completion))) => break Some(completion),
-                    Ok(None) => break None,
-                    Err(err) => {
-                        let err = ManagesieveCommandSendError::ParseResponse(err);
-                        return ManagesieveCoroutineState::Complete(Err(err));
-                    }
-                }
-            };
-
-            let Some(completion) = completion else {
-                if self.len > MAX_RESPONSE {
-                    let err = ManagesieveCommandSendError::ResponseTooLarge;
-                    return ManagesieveCoroutineState::Complete(Err(err));
-                }
-
-                self.wants_read = true;
-                continue;
-            };
-
-            let data = mem::take(&mut self.data);
-            let response = ManagesieveResponse { data, completion };
-            let trailing = self.lines.pending().to_vec();
-
-            debug!("response complete");
-            trace!("{response:?}");
-
-            let out = ManagesieveResponseReadOk { response, trailing };
-            return ManagesieveCoroutineState::Complete(Ok(out));
+impl Error for ManagesieveCommandSendError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::ParseResponse(err) => err.source(),
+            Self::Net(err) => Some(err),
+            _ => None,
         }
     }
 }
 
-/// I/O-free coroutine sending one command and reading its response.
+impl From<ManagesieveResponseParseError> for ManagesieveCommandSendError {
+    fn from(err: ManagesieveResponseParseError) -> Self {
+        Self::ParseResponse(err)
+    }
+}
+
+impl From<NetError> for ManagesieveCommandSendError {
+    fn from(err: NetError) -> Self {
+        match err {
+            NetError::Eof => Self::Eof,
+            err => Self::Net(err),
+        }
+    }
+}
+
+/// The failure of a command: which one, and how it failed.
 ///
-/// `Cmd: Into<Vec<u8>>` is satisfied by every `Managesieve*Command`
-/// struct in this crate, each of which serialises itself whole,
-/// literals included, since the non-synchronising literal ManageSieve
-/// gives clients needs no continuation to travel.
-pub struct ManagesieveCommandSend<Cmd> {
-    bytes: Option<Vec<u8>>,
-    read: ManagesieveResponseRead,
-    _cmd: PhantomData<Cmd>,
+/// It is the error of every command with no failure of its own, and what
+/// the others hold in a variant.
+#[derive(Clone, Debug)]
+pub struct ManagesieveCommandError {
+    /// The command as its failure names it, such as `GETSCRIPT`: a label
+    /// for the message, not a key to match on.
+    pub command: &'static str,
+    /// How the command failed.
+    pub failure: ManagesieveCommandFailure,
 }
 
-impl<Cmd: Into<Vec<u8>>> ManagesieveCommandSend<Cmd> {
-    /// Creates the coroutine, serialising `cmd` upfront.
-    pub fn new(cmd: Cmd) -> Self {
-        Self {
-            bytes: Some(cmd.into()),
-            read: ManagesieveResponseRead::new(),
-            _cmd: PhantomData,
+impl ManagesieveCommandError {
+    /// The NO or BYE completion the server refused the command with.
+    pub fn rejection(&self) -> Option<&ManagesieveCompletion> {
+        match &self.failure {
+            ManagesieveCommandFailure::Rejected(completion) => Some(completion),
+            ManagesieveCommandFailure::Send(_) => None,
         }
     }
 }
 
-impl<Cmd> ManagesieveCoroutine for ManagesieveCommandSend<Cmd> {
-    type Yield = ManagesieveYield;
-    type Return = Result<ManagesieveResponseReadOk, ManagesieveCommandSendError>;
+impl fmt::Display for ManagesieveCommandError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let command = self.command;
 
-    fn resume(
-        &mut self,
-        arg: Option<&[u8]>,
-    ) -> ManagesieveCoroutineState<Self::Yield, Self::Return> {
-        if let Some(bytes) = self.bytes.take() {
-            trace!("send bytes: {}", escape_byte_string(&bytes));
-            debug!("command sent, awaiting response");
-            return ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes));
+        match &self.failure {
+            ManagesieveCommandFailure::Rejected(completion) => {
+                write!(f, "ManageSieve {command} failed: {completion}")
+            }
+            ManagesieveCommandFailure::Send(_) => write!(f, "ManageSieve {command} failed"),
         }
-
-        self.read.resume(arg)
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use alloc::{vec, vec::Vec};
+impl Error for ManagesieveCommandError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match &self.failure {
+            ManagesieveCommandFailure::Rejected(_) => None,
+            ManagesieveCommandFailure::Send(err) => Some(err),
+        }
+    }
+}
 
-    use crate::{
-        rfc5804::response::{ManagesieveResponseParseError, ManagesieveStatus},
-        send::*,
+/// How a command fails.
+#[derive(Clone, Debug)]
+pub enum ManagesieveCommandFailure {
+    /// The server refused the command with a NO, or closed the session
+    /// with a BYE.
+    Rejected(ManagesieveCompletion),
+    /// The underlying command exchange failed.
+    Send(ManagesieveCommandSendError),
+}
+
+/// Writes `command`, then reads its response.
+///
+/// The command is serialised whole, literals included, since the
+/// non-synchronising literal ManageSieve gives clients needs no
+/// continuation to travel. The lines already read before it is written
+/// answer nothing and are skipped, but for a BYE: the session closed, so
+/// the command is not written and the BYE is its completion. Only its
+/// first line is traced: a literal after it carries a script, never
+/// logged.
+pub async fn managesieve_send<V: ManagesieveIo>(
+    io: Io<V>,
+    handle: Handle,
+    command: impl Into<Vec<u8>>,
+) -> Result<ManagesieveResponse, ManagesieveCommandSendError> {
+    let bytes = command.into();
+
+    if managesieve_drain(io, handle).await {
+        debug!("session closed before the command, not sending it");
+        return managesieve_response_read(io, handle).await;
+    }
+
+    let line = bytes
+        .iter()
+        .position(|byte| *byte == b'\n')
+        .map_or(bytes.len(), |end| end + 1);
+
+    trace!("send bytes: {}", escape_byte_string(&bytes[..line]));
+
+    if line < bytes.len() {
+        trace!("send {} more bytes", bytes.len() - line);
+    }
+
+    io.write_owned(handle, bytes).await?;
+    debug!("command sent, awaiting response");
+
+    managesieve_response_read(io, handle).await
+}
+
+/// Reads one response: its data lines, then its completion.
+///
+/// Consumes no byte past the completion, which stays unread for the
+/// next exchange. Fails with
+/// [`ManagesieveCommandSendError::ResponseTooLarge`] once the response
+/// reaches [`MAX_RESPONSE`] bytes before its completion, or when its
+/// completion ends past them.
+pub async fn managesieve_response_read<V: ManagesieveIo>(
+    io: Io<V>,
+    handle: Handle,
+) -> Result<ManagesieveResponse, ManagesieveCommandSendError> {
+    let mut data = Vec::new();
+    let mut taken = 0;
+
+    loop {
+        match managesieve_line_read(io, handle, &mut taken, true).await? {
+            ManagesieveLine::Data(line) => data.push(line),
+            ManagesieveLine::Completion(completion) => {
+                let response = ManagesieveResponse { data, completion };
+                debug!("response complete");
+                trace!("{response:?}");
+                return Ok(response);
+            }
+        }
+
+        if taken >= MAX_RESPONSE {
+            return Err(ManagesieveCommandSendError::ResponseTooLarge);
+        }
+    }
+}
+
+/// Sends `command`, named `name` in its failure, and returns its response
+/// on OK, or the failure of the command: its exchange that failed, or its
+/// NO or BYE.
+pub(crate) async fn managesieve_send_ok<V: ManagesieveIo>(
+    io: Io<V>,
+    handle: Handle,
+    name: &'static str,
+    command: impl Into<Vec<u8>>,
+) -> Result<ManagesieveResponse, ManagesieveCommandError> {
+    let failed = |failure| ManagesieveCommandError {
+        command: name,
+        failure,
     };
 
-    struct Ping;
+    let sent = managesieve_send(io, handle, command).await;
+    let response = sent.map_err(|err| failed(ManagesieveCommandFailure::Send(err)))?;
+    let accepted = response.into_result();
 
-    impl From<Ping> for Vec<u8> {
-        fn from(_: Ping) -> Vec<u8> {
-            b"NOOP\r\n".to_vec()
-        }
-    }
+    accepted.map_err(|completion| failed(ManagesieveCommandFailure::Rejected(completion)))
+}
 
-    #[test]
-    fn writes_the_command_then_reads_its_response() {
-        let mut send = ManagesieveCommandSend::new(Ping);
+/// Reads one logical line, a literal resuming it as many times as it
+/// carries some, and consumes it.
+///
+/// `taken` counts the bytes of the lines of the same response read
+/// before, this one added once read: the line fails with
+/// [`ManagesieveCommandSendError::ResponseTooLarge`] when it reaches
+/// [`MAX_RESPONSE`] together with them unended, or ends past it, so the
+/// bound holds however the reads split the bytes. Each byte is searched
+/// for a line ending, lexed and copied once, however many reads the line
+/// takes. `trace_bytes` says whether the bytes read are traced, or only
+/// their count.
+pub(crate) async fn managesieve_line_read<V: ManagesieveIo>(
+    io: Io<V>,
+    handle: Handle,
+    taken: &mut usize,
+    trace_bytes: bool,
+) -> Result<ManagesieveLine, ManagesieveCommandSendError> {
+    let before = *taken;
+    let mut scan = LineScan::default();
+    let mut traced = 0;
 
-        let bytes = match send.resume(None) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        };
-        assert_eq!(bytes, b"NOOP\r\n");
+    let read = io.read_until(handle, |mut view| {
+        let data = view.data();
 
-        assert!(matches!(
-            send.resume(None),
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead)
-        ));
-
-        let out = match send.resume(Some(b"OK \"NOOP completed\"\r\n")) {
-            ManagesieveCoroutineState::Complete(Ok(out)) => out,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        };
-
-        assert_eq!(out.response.completion.status, ManagesieveStatus::Ok);
-        assert!(out.trailing.is_empty());
-    }
-
-    #[test]
-    fn reads_a_response_arriving_in_pieces_and_keeps_what_follows() {
-        let mut read = ManagesieveResponseRead::new();
-
-        assert!(matches!(
-            read.resume(None),
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead)
-        ));
-        assert!(matches!(
-            read.resume(Some(b"\"IMPLEMENTATION\" \"Ex")),
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead)
-        ));
-
-        let out = match read.resume(Some(b"ample1\"\r\nOK\r\nNOOP\r\n")) {
-            ManagesieveCoroutineState::Complete(Ok(out)) => out,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        };
-
-        assert_eq!(out.response.data.len(), 1);
-        assert_eq!(out.trailing, b"NOOP\r\n");
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let mut read = ManagesieveResponseRead::new();
-        read.resume(None);
-
-        let err = match read.resume(Some(b"")) {
-            ManagesieveCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        };
-
-        assert_eq!(err, ManagesieveCommandSendError::Eof);
-    }
-
-    #[test]
-    fn a_response_that_never_ends_returns_a_too_large_error() {
-        let mut read = ManagesieveResponseRead::new();
-        read.resume(None);
-
-        // NOTE: no CRLF anywhere, so nothing can ever complete and the
-        // buffer would otherwise grow for as long as the server writes.
-        let flood = vec![b'x'; MAX_RESPONSE + 1];
-        let err = match read.resume(Some(&flood)) {
-            ManagesieveCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        };
-
-        assert_eq!(err, ManagesieveCommandSendError::ResponseTooLarge);
-    }
-
-    #[test]
-    fn data_lines_that_never_end_return_a_too_large_error() {
-        let mut read = ManagesieveResponseRead::new();
-        read.resume(None);
-
-        let mut line = b"{1048576}\r\n".to_vec();
-        line.resize(line.len() + 1024 * 1024, b'x');
-        line.extend_from_slice(b"\r\n");
-
-        for _ in 0..8 {
-            assert!(matches!(
-                read.resume(Some(&line)),
-                ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead)
-            ));
+        if let Some(fresh) = data.get(traced..).filter(|fresh| !fresh.is_empty()) {
+            match trace_bytes {
+                true => trace!("read bytes: {}", escape_byte_string(fresh)),
+                false => trace!("read {} bytes", fresh.len()),
+            }
         }
 
-        let err = match read.resume(Some(&line)) {
-            ManagesieveCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        };
+        traced = data.len();
 
-        assert_eq!(err, ManagesieveCommandSendError::ResponseTooLarge);
-    }
+        match scan.scan(data) {
+            Ok(Some((_, consumed))) if before.saturating_add(consumed) > MAX_RESPONSE => {
+                Some(Err(ManagesieveCommandSendError::ResponseTooLarge))
+            }
+            Ok(Some((tokens, consumed))) => {
+                view.consume(consumed);
+                Some(Ok((tokens, consumed)))
+            }
+            Ok(None) if before.saturating_add(data.len()) >= MAX_RESPONSE => {
+                Some(Err(ManagesieveCommandSendError::ResponseTooLarge))
+            }
+            Ok(None) => None,
+            Err(err) => Some(Err(err.into())),
+        }
+    });
 
-    #[test]
-    fn a_malformed_response_returns_a_parse_error() {
-        let mut read = ManagesieveResponseRead::new();
-        read.resume(None);
+    let (tokens, consumed) = read.await??;
+    *taken = before.saturating_add(consumed);
 
-        let err = match read.resume(Some(b"MAYBE\r\n")) {
-            ManagesieveCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        };
+    Ok(ManagesieveLine::from_tokens(tokens)?)
+}
 
-        assert!(matches!(
-            err,
-            ManagesieveCommandSendError::ParseResponse(
-                ManagesieveResponseParseError::UnknownStatus(_)
-            )
-        ));
-    }
+/// Skips the whole lines read before a command, or a client response of
+/// AUTHENTICATE, is written, and tells whether a BYE waits.
+///
+/// They cannot answer what is not yet sent: a completion among them
+/// would end its exchange before the server read it. A BYE is left for
+/// the read and the caller writes nothing, the session being closed. A
+/// line not read whole, or one that does not parse, is left for the
+/// read, which fails on it.
+pub(crate) async fn managesieve_drain<V: ManagesieveIo>(io: Io<V>, handle: Handle) -> bool {
+    let drain = io.peek(handle, |mut view| {
+        loop {
+            let data = view.data();
+
+            let Ok(Some((tokens, consumed))) = scan_line(data) else {
+                return false;
+            };
+
+            match ManagesieveLine::from_tokens(tokens) {
+                Ok(ManagesieveLine::Completion(completion))
+                    if completion.status == ManagesieveStatus::Bye =>
+                {
+                    return true;
+                }
+                Ok(_) => {}
+                Err(_) => return false,
+            }
+
+            debug!("skipping a line read before its command");
+            trace!("{}", escape_byte_string(&data[..consumed]));
+            view.consume(consumed);
+        }
+    });
+
+    drain.await
+}
+
+/// The number of bytes read and left unread on `handle`.
+///
+/// Before a TLS upgrade, any is an injection.
+pub(crate) async fn managesieve_unread<V: ManagesieveIo>(io: Io<V>, handle: Handle) -> usize {
+    io.peek(handle, |view| view.data().len()).await
 }

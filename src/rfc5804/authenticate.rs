@@ -1,3 +1,5 @@
+//! # AUTHENTICATE
+//!
 //! The AUTHENTICATE command, the one exchange in the protocol with a
 //! shape of its own ([RFC 5804 section 2.1]).
 //!
@@ -11,7 +13,7 @@
 //! and adding one to io-sasl adds one arm.
 //!
 //! That also makes the server-first mechanisms free. A mechanism
-//! answering the first resume with `WantsRead` has nothing to inline,
+//! asking `SaslResponse::Wait` first has nothing to inline,
 //! so the command goes out bare and the server's first challenge is fed
 //! back; CRAM-MD5 is the one that needs it, and no protocol crate had
 //! it before this one.
@@ -25,28 +27,55 @@
 //! The exchange is cancelled properly when a mechanism refuses what the
 //! server said. RFC 5804 section 2.1 gives clients the `"*"` string for
 //! it, and sending it leaves a session the caller can keep using
-//! instead of a stream out of step with its server.
+//! instead of a stream out of step with its server; a cancellation not
+//! written, or whose reply was not read whole, fails with
+//! [`ManagesieveAuthenticateError::CancelFailed`].
+//!
+//! Nothing cancels an exchange the server accepted. A mechanism refusing
+//! the OK ending it, a server signature that does not verify for one,
+//! fails with [`ManagesieveAuthenticateError::Unverified`], and the
+//! stream is not to be used.
 //!
 //! [RFC 5804 section 2.1]: https://www.rfc-editor.org/rfc/rfc5804#section-2.1
 //!
 //! # Example
 //!
+//! The stream must be connected and TLS negotiated; the example reads the
+//! greeting before authenticating, as a server sends it first. Both
+//! coroutines are pumped by the same loop over the same read buffer.
+//!
 //! ```rust,no_run
 //! use std::{
+//!     future::Future,
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
-//! use io_managesieve::{
-//!     coroutine::{ManagesieveCoroutine, ManagesieveCoroutineState, ManagesieveYield},
-//!     rfc5804::authenticate::{ManagesieveAuthenticate, ManagesieveAuthenticateOptions},
+//! use io_free::{
+//!     buffer::{Handle, ReadBuffer},
+//!     io::Io,
+//!     pump::{Pump, PumpState},
 //! };
+//! use io_managesieve::{
+//!     coroutine::{Managesieve, ManagesieveOutput, ManagesieveYield},
+//!     rfc5804::{
+//!         authenticate::{
+//!             ManagesieveAuthenticateOptions, managesieve_authenticate,
+//!         },
+//!         greeting::managesieve_greeting_get,
+//!     },
+//!     send::MAX_RESPONSE,
+//! };
+//! use io_net::{NetAnswer, NetOutput, NetReadParams, NetWriteParams, NetYield};
 //! use io_sasl::rfc4616::plain::SaslPlainCreds;
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, greeting read)
 //! let mut stream = TcpStream::connect("localhost:4190").unwrap();
+//! let mut buffer = ReadBuffer::new(4096, 2 * MAX_RESPONSE);
+//! let io = Io::<Managesieve>::new();
 //!
-//! let mut buf = [0u8; 4096];
+//! let greeting = managesieve_greeting_get(io, Handle(0));
+//! pump(&mut stream, &mut buffer, greeting).unwrap();
 //!
 //! let creds = SaslPlainCreds {
 //!     authzid: None,
@@ -59,65 +88,312 @@
 //!     ..Default::default()
 //! };
 //!
-//! let mut coroutine = ManagesieveAuthenticate::new(creds, opts);
-//! let mut arg = None;
+//! let auth = managesieve_authenticate(io, Handle(0), creds, opts);
+//! let capabilities = pump(&mut stream, &mut buffer, auth).unwrap();
 //!
-//! loop {
-//!     match coroutine.resume(arg.take()) {
-//!         ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
+//! println!("{capabilities}");
+//!
+//! fn pump<F: Future>(
+//!     stream: &mut TcpStream,
+//!     buffer: &mut ReadBuffer,
+//!     coroutine: F,
+//! ) -> F::Output {
+//!     let coroutine = pin!(coroutine);
+//!     let mut pump = Pump::<Managesieve, _, _>::new(coroutine, buffer);
+//!
+//!     loop {
+//!         match pump.resume() {
+//!             PumpState::Yielded {
+//!                 request,
+//!                 mut answer,
+//!             } => match request {
+//!                 ManagesieveYield::Net(NetYield::Write(NetWriteParams { bytes, .. })) => {
+//!                     stream.write_all(&bytes).unwrap();
+//!                     let written = NetOutput::Write(Ok(()));
+//!                     answer.reply(ManagesieveOutput::Net(written));
+//!                 }
+//!                 ManagesieveYield::Net(NetYield::Read(NetReadParams { handle, .. })) => {
+//!                     let spare = answer.spare(handle).unwrap();
+//!                     let n = stream.read(spare).unwrap();
+//!                     answer.filled(handle, n);
+//!                 }
+//!                 _ => unreachable!("a command only reads and writes"),
+//!             },
+//!             PumpState::Complete(output) => return output,
 //!         }
-//!         ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ManagesieveCoroutineState::Complete(Ok(_capabilities)) => break,
-//!         ManagesieveCoroutineState::Complete(Err(err)) => panic!("{err}"),
 //!     }
 //! }
 //! ```
 
-use core::{fmt, mem};
+use core::{error::Error, fmt};
 
 use alloc::{boxed::Box, vec::Vec};
 
 use base64::{Engine, engine::general_purpose::STANDARD as base64};
+use io_free::{
+    buffer::{Handle, ReadBufferNone},
+    io::Io,
+    pump::{Pump, PumpState},
+};
+use io_net::NetAsk;
+use io_random::{RandomAsk, RandomError};
 #[cfg(feature = "cram-md5")]
-use io_sasl::rfc2195::cram_md5::{SaslCramMd5, SaslCramMd5Error};
+use io_sasl::rfc2195::cram_md5::{SaslCramMd5Error, sasl_cram_md5};
 use io_sasl::{
-    coroutine::{SaslArg, SaslCoroutine, SaslCoroutineState, SaslYield},
-    login::{SaslLogin, SaslLoginError},
+    exchange::{SaslAnswer, SaslExchange, SaslResponse},
+    login::{SaslLoginError, sasl_login},
     mechanism::{Sasl, SaslMechanism},
-    rfc4422::external::{SaslExternal, SaslExternalError},
-    rfc4505::anonymous::{SaslAnonymous, SaslAnonymousError},
-    rfc4616::plain::{SaslPlain, SaslPlainError},
-    rfc7628::oauthbearer::{SaslOauthbearer, SaslOauthbearerError},
-    xoauth2::{SaslXoauth2, SaslXoauth2Error},
+    rfc4422::external::{SaslExternalError, sasl_external},
+    rfc4505::anonymous::{SaslAnonymousError, sasl_anonymous},
+    rfc4616::plain::{SaslPlainError, sasl_plain},
+    rfc7628::oauthbearer::{SaslOauthbearerError, sasl_oauthbearer},
+    xoauth2::{SaslXoauth2Error, sasl_xoauth2},
 };
 #[cfg(feature = "scram")]
 use io_sasl::{
-    rfc5802::{SaslScramError, SaslScramOptions, scram_sha_1::SaslScramSha1},
-    rfc7677::scram_sha_256::SaslScramSha256,
-    scram_sha_512::SaslScramSha512,
+    rfc5802::{SaslScramError, SaslScramOptions, scram_sha_1::sasl_scram_sha_1},
+    rfc7677::scram_sha_256::sasl_scram_sha_256,
+    scram_sha_512::sasl_scram_sha_512,
 };
-use log::{debug, trace};
+use log::debug;
 use secrecy::{ExposeSecret, SecretBox};
-use thiserror::Error;
 
 use crate::{
-    coroutine::*,
+    coroutine::{ManagesieveAuthenticateIo, ManagesieveIo},
     rfc5804::{
-        capability::{
-            ManagesieveCapabilities, ManagesieveCapabilityGet, ManagesieveCapabilityGetError,
-        },
+        capability::{ManagesieveCapabilities, managesieve_capability_get},
         response::{
-            LineBuffer, ManagesieveCompletion, ManagesieveLine, ManagesieveResponseCode,
+            ManagesieveCompletion, ManagesieveLine, ManagesieveResponseCode,
             ManagesieveResponseParseError, ManagesieveStatus,
         },
     },
-    send::{MAX_RESPONSE, ManagesieveCommandSendError},
+    send::{
+        MAX_RESPONSE, ManagesieveCommandError, ManagesieveCommandSendError, managesieve_drain,
+        managesieve_line_read,
+    },
     utils::string,
 };
+
+/// A mechanism run step by step, as the lines of the server come.
+type SaslPump<'f, F> = Pump<'f, SaslExchange, F, ReadBufferNone>;
+
+/// The random bytes a SCRAM client nonce left empty is drawn from: 144
+/// bits, 24 characters once in base64.
+const NONCE_LEN: usize = 18;
+
+/// Failure causes during the ManageSieve AUTHENTICATE exchange.
+#[derive(Debug)]
+pub enum ManagesieveAuthenticateError {
+    /// The server refused the exchange, AUTH-TOO-WEAK, ENCRYPT-NEEDED
+    /// and TRANSITION-NEEDED being the codes to expect.
+    Rejected(ManagesieveCompletion),
+    /// Credentials were given for a mechanism this crate does not
+    /// frame.
+    ///
+    /// io-sasl computes more mechanisms than this crate wires up: the
+    /// two Kerberos relays answer with what the caller's security
+    /// context produced rather than with what the server sent, which
+    /// takes a yield vocabulary this coroutine does not have. They are
+    /// named rather than silently skipped.
+    UnsupportedMechanism(SaslMechanism),
+    /// The server answered OK before the mechanism sent anything, or,
+    /// for a mechanism speaking second, before the challenge it answers.
+    UnexpectedOk,
+    /// A challenge line was not one string.
+    ///
+    /// The exchange ends without answering it, the server waiting for a
+    /// client response: the stream is out of step.
+    InvalidChallenge,
+    /// The exchange was cancelled after `failure`, and the cancellation
+    /// was not written, or its reply not read whole: the stream is out of
+    /// step.
+    CancelFailed {
+        /// Why the mechanism refused what the server said.
+        failure: Box<ManagesieveAuthenticateError>,
+        /// Why the cancellation failed.
+        cause: ManagesieveCommandSendError,
+    },
+    /// The server answered OK, and the client refused its final answer
+    /// with the error held: SASL data not valid base64 or refused by the
+    /// mechanism, or an exchange ended before the mechanism verified it.
+    ///
+    /// The server holds a session the client did not verify, which no
+    /// cancellation undoes: the stream is not to be used.
+    Unverified(Box<ManagesieveAuthenticateError>),
+    /// A challenge or a final SASL response was not valid base64.
+    InvalidBase64,
+    /// The SASL ANONYMOUS mechanism failed.
+    Anonymous(SaslAnonymousError),
+    /// The SASL CRAM-MD5 mechanism failed.
+    #[cfg(feature = "cram-md5")]
+    CramMd5(SaslCramMd5Error),
+    /// The SASL EXTERNAL mechanism failed.
+    External(SaslExternalError),
+    /// The SASL LOGIN mechanism failed.
+    Login(SaslLoginError),
+    /// The SASL PLAIN mechanism failed.
+    Plain(SaslPlainError),
+    /// The SASL OAUTHBEARER mechanism failed.
+    Oauthbearer(SaslOauthbearerError),
+    /// The SASL XOAUTH2 mechanism failed.
+    Xoauth2(SaslXoauth2Error),
+    /// A SASL SCRAM profile failed.
+    #[cfg(feature = "scram")]
+    Scram(SaslScramError),
+    /// The follow-up CAPABILITY command failed.
+    Capability(ManagesieveCommandError),
+    /// The response could not be parsed.
+    ParseResponse(ManagesieveResponseParseError),
+    /// The underlying exchange failed.
+    Send(ManagesieveCommandSendError),
+    /// The SCRAM client nonce left empty could not be drawn: the host's
+    /// random bytes failed, before anything was written.
+    Random(RandomError),
+}
+
+impl fmt::Display for ManagesieveAuthenticateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rejected(completion) => {
+                write!(f, "ManageSieve AUTHENTICATE failed: {completion}")
+            }
+            Self::UnsupportedMechanism(mechanism) => write!(
+                f,
+                "ManageSieve AUTHENTICATE failed: {} mechanism is not supported by this crate",
+                mechanism.as_str()
+            ),
+            Self::UnexpectedOk => f.write_str(
+                "ManageSieve AUTHENTICATE failed: server returned OK before the mechanism could send",
+            ),
+            Self::InvalidChallenge => {
+                f.write_str("ManageSieve AUTHENTICATE failed: malformed server challenge")
+            }
+            Self::CancelFailed { failure, .. } => {
+                write!(f, "{failure}, and the cancellation failed")
+            }
+            Self::Unverified(failure) => {
+                write!(f, "{failure}, after the server accepted the exchange")
+            }
+            Self::InvalidBase64 => {
+                f.write_str("ManageSieve AUTHENTICATE failed: invalid base64 in server challenge")
+            }
+            Self::Capability(err) => fmt::Display::fmt(err, f),
+            Self::Random(_) => {
+                f.write_str("ManageSieve AUTHENTICATE failed: client nonce not drawn")
+            }
+            Self::Anonymous(_)
+            | Self::External(_)
+            | Self::Login(_)
+            | Self::Plain(_)
+            | Self::Oauthbearer(_)
+            | Self::Xoauth2(_)
+            | Self::ParseResponse(_)
+            | Self::Send(_) => f.write_str("ManageSieve AUTHENTICATE failed"),
+            #[cfg(feature = "cram-md5")]
+            Self::CramMd5(_) => f.write_str("ManageSieve AUTHENTICATE failed"),
+            #[cfg(feature = "scram")]
+            Self::Scram(_) => f.write_str("ManageSieve AUTHENTICATE failed"),
+        }
+    }
+}
+
+impl Error for ManagesieveAuthenticateError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::CancelFailed { cause: err, .. } => Some(err),
+            Self::Unverified(failure) => failure.source(),
+            Self::Anonymous(err) => Some(err),
+            #[cfg(feature = "cram-md5")]
+            Self::CramMd5(err) => Some(err),
+            Self::External(err) => Some(err),
+            Self::Login(err) => Some(err),
+            Self::Plain(err) => Some(err),
+            Self::Oauthbearer(err) => Some(err),
+            Self::Xoauth2(err) => Some(err),
+            #[cfg(feature = "scram")]
+            Self::Scram(err) => Some(err),
+            Self::Capability(err) => err.source(),
+            Self::ParseResponse(err) => Some(err),
+            Self::Send(err) => Some(err),
+            Self::Random(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<RandomError> for ManagesieveAuthenticateError {
+    fn from(err: RandomError) -> Self {
+        Self::Random(err)
+    }
+}
+
+impl From<SaslAnonymousError> for ManagesieveAuthenticateError {
+    fn from(err: SaslAnonymousError) -> Self {
+        Self::Anonymous(err)
+    }
+}
+
+#[cfg(feature = "cram-md5")]
+impl From<SaslCramMd5Error> for ManagesieveAuthenticateError {
+    fn from(err: SaslCramMd5Error) -> Self {
+        Self::CramMd5(err)
+    }
+}
+
+impl From<SaslExternalError> for ManagesieveAuthenticateError {
+    fn from(err: SaslExternalError) -> Self {
+        Self::External(err)
+    }
+}
+
+impl From<SaslLoginError> for ManagesieveAuthenticateError {
+    fn from(err: SaslLoginError) -> Self {
+        Self::Login(err)
+    }
+}
+
+impl From<SaslPlainError> for ManagesieveAuthenticateError {
+    fn from(err: SaslPlainError) -> Self {
+        Self::Plain(err)
+    }
+}
+
+impl From<SaslOauthbearerError> for ManagesieveAuthenticateError {
+    fn from(err: SaslOauthbearerError) -> Self {
+        Self::Oauthbearer(err)
+    }
+}
+
+impl From<SaslXoauth2Error> for ManagesieveAuthenticateError {
+    fn from(err: SaslXoauth2Error) -> Self {
+        Self::Xoauth2(err)
+    }
+}
+
+#[cfg(feature = "scram")]
+impl From<SaslScramError> for ManagesieveAuthenticateError {
+    fn from(err: SaslScramError) -> Self {
+        Self::Scram(err)
+    }
+}
+
+impl From<ManagesieveCommandError> for ManagesieveAuthenticateError {
+    fn from(err: ManagesieveCommandError) -> Self {
+        Self::Capability(err)
+    }
+}
+
+impl From<ManagesieveResponseParseError> for ManagesieveAuthenticateError {
+    fn from(err: ManagesieveResponseParseError) -> Self {
+        Self::ParseResponse(err)
+    }
+}
+
+impl From<ManagesieveCommandSendError> for ManagesieveAuthenticateError {
+    fn from(err: ManagesieveCommandSendError) -> Self {
+        Self::Send(err)
+    }
+}
 
 /// The AUTHENTICATE command ([RFC 5804 section 2.1]).
 ///
@@ -151,7 +427,7 @@ impl From<ManagesieveAuthenticateCommand> for Vec<u8> {
     }
 }
 
-/// Options for [`ManagesieveAuthenticate::new`].
+/// Options for [`managesieve_authenticate`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ManagesieveAuthenticateOptions {
     /// Inline the mechanism's initial response with the command,
@@ -168,724 +444,326 @@ pub struct ManagesieveAuthenticateOptions {
     /// LANGUAGE and MAXREDIRECTS may be per-user. Off by default, since
     /// it costs a round trip a caller may not need.
     pub ensure_capabilities: bool,
-    /// The bounds on the iteration count a SCRAM server may announce.
-    #[cfg(feature = "scram")]
-    pub scram: SaslScramOptions,
+    /// Lowest SCRAM iteration count to accept, `None` for io-sasl's default.
+    pub scram_min_iterations: Option<u32>,
+    /// Highest SCRAM iteration count to accept, `None` for io-sasl's default.
+    pub scram_max_iterations: Option<u32>,
 }
 
+#[cfg(feature = "scram")]
 impl ManagesieveAuthenticateOptions {
-    /// Builds the mechanism `sasl` describes.
-    fn mechanism(&self, sasl: Sasl) -> Result<Mechanism, ManagesieveAuthenticateError> {
-        let mechanism = match sasl {
-            Sasl::Anonymous(creds) => Mechanism::Anonymous(SaslAnonymous::new(creds)),
-            #[cfg(feature = "cram-md5")]
-            Sasl::CramMd5(creds) => Mechanism::CramMd5(SaslCramMd5::new(creds)),
-            Sasl::External(creds) => Mechanism::External(SaslExternal::new(creds)),
-            Sasl::Login(creds) => Mechanism::Login(SaslLogin::new(creds)),
-            Sasl::Plain(creds) => Mechanism::Plain(SaslPlain::new(creds)),
-            Sasl::Oauthbearer(creds) => Mechanism::Oauthbearer(SaslOauthbearer::new(creds)),
-            Sasl::Xoauth2(creds) => Mechanism::Xoauth2(SaslXoauth2::new(creds)),
-            #[cfg(feature = "scram")]
-            Sasl::ScramSha1(creds) => {
-                Mechanism::ScramSha1(SaslScramSha1::new(creds, self.scram.clone()))
-            }
-            #[cfg(feature = "scram")]
-            Sasl::ScramSha256(creds) => {
-                Mechanism::ScramSha256(SaslScramSha256::new(creds, self.scram.clone()))
-            }
-            #[cfg(feature = "scram")]
-            Sasl::ScramSha512(creds) => {
-                Mechanism::ScramSha512(SaslScramSha512::new(creds, self.scram.clone()))
-            }
-            // NOTE: the Kerberos relays land here, and so does whatever
-            // io-sasl gains under a feature this crate does not enable
-            // but another crate in the build does.
-            sasl => {
-                let mechanism = sasl.mechanism();
-                return Err(ManagesieveAuthenticateError::UnsupportedMechanism(
-                    mechanism,
-                ));
-            }
-        };
-
-        Ok(mechanism)
-    }
-}
-
-/// Failure causes during the ManageSieve AUTHENTICATE exchange.
-#[derive(Debug, Error)]
-pub enum ManagesieveAuthenticateError {
-    /// The server refused the exchange, AUTH-TOO-WEAK, ENCRYPT-NEEDED
-    /// and TRANSITION-NEEDED being the codes to expect.
-    #[error("ManageSieve AUTHENTICATE failed: {0}")]
-    Rejected(ManagesieveCompletion),
-    /// Credentials were given for a mechanism this crate does not
-    /// frame.
-    ///
-    /// io-sasl computes more mechanisms than this crate wires up: the
-    /// two Kerberos relays answer with what the caller's security
-    /// context produced rather than with what the server sent, which
-    /// takes a yield vocabulary this coroutine does not have. They are
-    /// named rather than silently skipped.
-    #[error("ManageSieve AUTHENTICATE failed: {} mechanism is not supported by this crate", .0.as_str())]
-    UnsupportedMechanism(SaslMechanism),
-    /// The server answered OK before the mechanism sent anything.
-    #[error("ManageSieve AUTHENTICATE failed: server returned OK before the mechanism could send")]
-    UnexpectedOk,
-    /// A challenge line was not one string.
-    #[error("ManageSieve AUTHENTICATE failed: malformed server challenge")]
-    InvalidChallenge,
-    /// A challenge or a final SASL response was not valid base64.
-    #[error("ManageSieve AUTHENTICATE failed: invalid base64 in server challenge")]
-    InvalidBase64,
-    /// The SASL ANONYMOUS mechanism failed.
-    #[error("ManageSieve AUTHENTICATE failed: {0}")]
-    Anonymous(#[from] SaslAnonymousError),
-    /// The SASL CRAM-MD5 mechanism failed.
-    #[cfg(feature = "cram-md5")]
-    #[error("ManageSieve AUTHENTICATE failed: {0}")]
-    CramMd5(#[from] SaslCramMd5Error),
-    /// The SASL EXTERNAL mechanism failed.
-    #[error("ManageSieve AUTHENTICATE failed: {0}")]
-    External(#[from] SaslExternalError),
-    /// The SASL LOGIN mechanism failed.
-    #[error("ManageSieve AUTHENTICATE failed: {0}")]
-    Login(#[from] SaslLoginError),
-    /// The SASL PLAIN mechanism failed.
-    #[error("ManageSieve AUTHENTICATE failed: {0}")]
-    Plain(#[from] SaslPlainError),
-    /// The SASL OAUTHBEARER mechanism failed.
-    #[error("ManageSieve AUTHENTICATE failed: {0}")]
-    Oauthbearer(#[from] SaslOauthbearerError),
-    /// The SASL XOAUTH2 mechanism failed.
-    #[error("ManageSieve AUTHENTICATE failed: {0}")]
-    Xoauth2(#[from] SaslXoauth2Error),
-    /// A SASL SCRAM profile failed.
-    #[cfg(feature = "scram")]
-    #[error("ManageSieve AUTHENTICATE failed: {0}")]
-    Scram(#[from] SaslScramError),
-    /// The follow-up CAPABILITY command failed.
-    #[error(transparent)]
-    Capability(#[from] ManagesieveCapabilityGetError),
-    /// The response could not be parsed.
-    #[error("ManageSieve AUTHENTICATE failed: {0}")]
-    ParseResponse(#[from] ManagesieveResponseParseError),
-    /// The underlying exchange failed.
-    #[error("ManageSieve AUTHENTICATE failed: {0}")]
-    Send(#[from] ManagesieveCommandSendError),
-    /// The coroutine was resumed after it completed.
-    #[error("ManageSieve AUTHENTICATE failed: coroutine resumed after completion")]
-    Completed,
-}
-
-/// I/O-free ManageSieve AUTHENTICATE coroutine.
-pub struct ManagesieveAuthenticate {
-    state: State,
-    mechanism: Option<Box<Mechanism>>,
-    buf: LineBuffer,
-    wants_read: bool,
-    capabilities: ManagesieveCapabilities,
-    opts: ManagesieveAuthenticateOptions,
-}
-
-impl ManagesieveAuthenticate {
-    /// Builds an AUTHENTICATE coroutine running the mechanism `sasl`
-    /// describes.
-    ///
-    /// Anything converting into a [`Sasl`] is accepted, so a caller
-    /// passes the per-mechanism credential struct directly. A SCRAM
-    /// exchange draws nothing here: its client nonce travels with the
-    /// credentials, so this coroutine stays free of both I/O and
-    /// randomness.
-    pub fn new(sasl: impl Into<Sasl>, opts: ManagesieveAuthenticateOptions) -> Self {
-        Self {
-            state: State::Start(sasl.into()),
-            mechanism: None,
-            buf: LineBuffer::default(),
-            wants_read: false,
-            capabilities: ManagesieveCapabilities::default(),
-            opts,
-        }
-    }
-
-    /// Advances the mechanism one step, mapping its yield onto the
-    /// payload to write, if any.
-    ///
-    /// [`None`] covers both a mechanism waiting for the server and one
-    /// that has finished speaking, which the framing answers the same
-    /// way: with nothing.
-    fn resume_sasl(
-        &mut self,
-        arg: SaslArg<'_>,
-    ) -> Result<Option<SecretBox<[u8]>>, ManagesieveAuthenticateError> {
-        let Some(mechanism) = self.mechanism.as_mut() else {
-            return Ok(None);
-        };
-
-        let payload = mechanism.resume(arg)?;
-        Ok(payload.map(SecretBox::from))
-    }
-
-    /// Reads one logical line out of the buffer, or asks for more.
-    fn take_line(&mut self) -> Result<Option<ManagesieveLine>, ManagesieveAuthenticateError> {
-        let Some(line) = self.buf.take_line()? else {
-            if self.buf.pending().len() > MAX_RESPONSE {
-                let err = ManagesieveCommandSendError::ResponseTooLarge;
-                return Err(err.into());
-            }
-
-            self.wants_read = true;
-            return Ok(None);
-        };
-
-        Ok(Some(line))
-    }
-
-    /// Whether the reply to a cancelled exchange has arrived, or
-    /// whatever came instead is past reading.
-    ///
-    /// The reply itself is thrown away: what the caller needs is why
-    /// the mechanism refused, and reading it is only what leaves the
-    /// session usable.
-    fn saw_cancellation_reply(&mut self) -> bool {
-        loop {
-            match self.buf.take_line() {
-                Ok(Some(ManagesieveLine::Completion(_))) => return true,
-                Ok(Some(ManagesieveLine::Data(_))) => {}
-                Ok(None) => return self.buf.pending().len() > MAX_RESPONSE,
-                Err(_) => return true,
-            }
-        }
-    }
-
-    /// Frames a client response: base64, then a ManageSieve string.
-    fn client_response(payload: &[u8]) -> Vec<u8> {
-        let mut bytes = string(base64.encode(payload).as_bytes());
-        bytes.extend_from_slice(b"\r\n");
-        bytes
-    }
-
-    /// Decides what to do once the server ended the exchange.
-    fn complete(
-        &mut self,
-        completion: ManagesieveCompletion,
-        pending: bool,
-    ) -> Result<Option<State>, ManagesieveAuthenticateError> {
-        if completion.status != ManagesieveStatus::Ok {
-            return Err(ManagesieveAuthenticateError::Rejected(completion));
-        }
-
-        // NOTE: with nothing inlined, a server finishing here never
-        // asked for what it claims to have authenticated.
-        if pending {
-            return Err(ManagesieveAuthenticateError::UnexpectedOk);
-        }
-
-        // NOTE: the final server data may ride in the SASL response
-        // code to save a round trip, and a mutual mechanism needs it
-        // before it can be told the exchange is over.
-        if let Some(ManagesieveResponseCode::Sasl(data)) = &completion.code {
-            let data = base64
-                .decode(data)
-                .map_err(|_| ManagesieveAuthenticateError::InvalidBase64)?;
-
-            self.resume_sasl(SaslArg::Input(&data))?;
-        }
-
-        // NOTE: the mechanism is told the exchange ended rather than
-        // dropped: one performing mutual authentication refuses here
-        // when it verified nothing, which is what stops a success reply
-        // from standing in for a proof the server never gave.
-        self.resume_sasl(SaslArg::Done)?;
-
-        let next = self
-            .opts
-            .ensure_capabilities
-            .then(|| State::Capability(ManagesieveCapabilityGet::new()));
-
-        Ok(next)
-    }
-}
-
-impl ManagesieveCoroutine for ManagesieveAuthenticate {
-    type Yield = ManagesieveYield;
-    type Return = Result<ManagesieveCapabilities, ManagesieveAuthenticateError>;
-
-    fn resume(
-        &mut self,
-        mut arg: Option<&[u8]>,
-    ) -> ManagesieveCoroutineState<Self::Yield, Self::Return> {
-        loop {
-            if mem::take(&mut self.wants_read) {
-                return ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead);
-            }
-
-            // NOTE: a step that completes leaves the coroutine done
-            match mem::replace(&mut self.state, State::Done) {
-                State::Start(sasl) => {
-                    let mechanism = match self.opts.mechanism(sasl) {
-                        Ok(mechanism) => mechanism,
-                        Err(err) => return ManagesieveCoroutineState::Complete(Err(err)),
-                    };
-
-                    let name = mechanism.mechanism();
-                    self.mechanism = Some(Box::new(mechanism));
-
-                    let payload = match self.resume_sasl(SaslArg::None) {
-                        Ok(payload) => payload,
-                        Err(err) => return ManagesieveCoroutineState::Complete(Err(err)),
-                    };
-
-                    // NOTE: draft-murchison-sasl-login is server-first,
-                    // prompting for the username, even though io-sasl
-                    // computes that username without a challenge.
-                    // Inlining it would be an initial response for a
-                    // mechanism sending data in the initial challenge,
-                    // which RFC 5804 section 2.1 tells servers to
-                    // reject.
-                    let inline = self.opts.initial_response && name != SaslMechanism::Login;
-
-                    let (initial_response, pending) = match payload {
-                        Some(payload) if inline => (Some(payload), None),
-                        payload => (None, payload),
-                    };
-
-                    let cmd = ManagesieveAuthenticateCommand {
-                        mechanism: name,
-                        initial_response,
-                    };
-
-                    self.state = State::Write {
-                        bytes: cmd.into(),
-                        pending,
-                    };
-                    debug!("{}", self.state);
-                }
-                State::Write { bytes, pending } => {
-                    self.state = State::Read { pending };
-                    debug!("{}", self.state);
-
-                    return ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes));
-                }
-                State::Read { mut pending } => {
-                    // NOTE: a resume carrying nothing still looks at the
-                    // buffer first, since a line the last read went
-                    // past is already there and asking for another read
-                    // would wait for bytes the server has no reason to
-                    // send.
-                    match arg.take() {
-                        Some(&[]) => {
-                            let err = ManagesieveCommandSendError::Eof.into();
-                            return ManagesieveCoroutineState::Complete(Err(err));
-                        }
-                        Some(data) => {
-                            trace!("read {} bytes", data.len());
-                            self.buf.push(data);
-                        }
-                        None => {}
-                    }
-
-                    let line = match self.take_line() {
-                        Ok(Some(line)) => line,
-                        Ok(None) => {
-                            self.state = State::Read { pending };
-                            continue;
-                        }
-                        Err(err) => return ManagesieveCoroutineState::Complete(Err(err)),
-                    };
-
-                    let completion = match line {
-                        ManagesieveLine::Completion(completion) => completion,
-                        ManagesieveLine::Data(line) => {
-                            let Some(challenge) = line.string(0) else {
-                                let err = ManagesieveAuthenticateError::InvalidChallenge;
-                                return ManagesieveCoroutineState::Complete(Err(err));
-                            };
-
-                            // NOTE: the challenge a mechanism that
-                            // already spoke answers is the empty one, so
-                            // it is answered from what the mechanism
-                            // yielded rather than fed back to it.
-                            let payload = match pending.take() {
-                                Some(payload) => Ok(Some(payload)),
-                                None => match base64.decode(challenge) {
-                                    Ok(challenge) => self.resume_sasl(SaslArg::Input(&challenge)),
-                                    Err(_) => Err(ManagesieveAuthenticateError::InvalidBase64),
-                                },
-                            };
-
-                            self.state = match payload {
-                                Ok(payload) => {
-                                    let payload = payload.as_ref().map(ExposeSecret::expose_secret);
-                                    let bytes = Self::client_response(payload.unwrap_or_default());
-
-                                    State::Write {
-                                        bytes,
-                                        pending: None,
-                                    }
-                                }
-                                Err(err) => State::Cancel(err),
-                            };
-
-                            debug!("{}", self.state);
-                            continue;
-                        }
-                    };
-
-                    match self.complete(completion, pending.is_some()) {
-                        Err(err) => return ManagesieveCoroutineState::Complete(Err(err)),
-                        Ok(Some(next)) => {
-                            self.state = next;
-                            debug!("{}", self.state);
-                        }
-                        Ok(None) => {
-                            debug!("authenticated");
-                            let capabilities = mem::take(&mut self.capabilities);
-                            return ManagesieveCoroutineState::Complete(Ok(capabilities));
-                        }
-                    }
-                }
-                State::Cancel(error) => {
-                    self.state = State::Abort(error);
-                    debug!("{}", self.state);
-
-                    let bytes = b"\"*\"\r\n".to_vec();
-                    return ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes));
-                }
-                State::Abort(error) => {
-                    let eof = matches!(arg, Some(&[]));
-
-                    if let Some(data) = arg.take() {
-                        trace!("read {} bytes", data.len());
-                        self.buf.push(data);
-                    }
-
-                    // NOTE: a connection dying under the cancellation is
-                    // not worth reporting over the failure that caused
-                    // it, so EOF ends the wait rather than replacing the
-                    // cause.
-                    if !eof && !self.saw_cancellation_reply() {
-                        self.state = State::Abort(error);
-                        self.wants_read = true;
-                        continue;
-                    }
-
-                    return ManagesieveCoroutineState::Complete(Err(error));
-                }
-                State::Capability(mut capability) => {
-                    // NOTE: no managesieve_try, a yield puts the state back
-                    let capabilities = match capability.resume(arg.take()) {
-                        ManagesieveCoroutineState::Yielded(yielded) => {
-                            self.state = State::Capability(capability);
-                            return ManagesieveCoroutineState::Yielded(yielded);
-                        }
-                        ManagesieveCoroutineState::Complete(Err(err)) => {
-                            return ManagesieveCoroutineState::Complete(Err(err.into()));
-                        }
-                        ManagesieveCoroutineState::Complete(Ok(capabilities)) => capabilities,
-                    };
-
-                    debug!("authenticated");
-                    return ManagesieveCoroutineState::Complete(Ok(capabilities));
-                }
-                State::Done => {
-                    let err = ManagesieveAuthenticateError::Completed;
-                    return ManagesieveCoroutineState::Complete(Err(err));
-                }
-            }
+    /// The options of the SCRAM profiles.
+    fn scram(&self) -> SaslScramOptions {
+        SaslScramOptions {
+            min_iterations: self.scram_min_iterations,
+            max_iterations: self.scram_max_iterations,
         }
     }
 }
 
-enum State {
-    Start(Sasl),
-    Write {
-        bytes: Vec<u8>,
-        pending: Option<SecretBox<[u8]>>,
-    },
-    Read {
-        pending: Option<SecretBox<[u8]>>,
-    },
-    Cancel(ManagesieveAuthenticateError),
-    Abort(ManagesieveAuthenticateError),
-    Capability(ManagesieveCapabilityGet),
-    Done,
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Start(_) => f.write_str("start mechanism"),
-            Self::Write { pending, .. } if pending.is_some() => f.write_str("send auth"),
-            Self::Write { .. } => f.write_str("send auth response"),
-            Self::Read { .. } => f.write_str("read challenge"),
-            Self::Cancel(_) => f.write_str("cancel exchange"),
-            Self::Abort(_) => f.write_str("read cancellation reply"),
-            Self::Capability(_) => f.write_str("fetch capabilities"),
-            Self::Done => f.write_str("done"),
-        }
-    }
-}
-
-/// The mechanisms this crate frames, one arm per [`Sasl`] variant it
-/// accepts.
-enum Mechanism {
-    Anonymous(SaslAnonymous),
-    #[cfg(feature = "cram-md5")]
-    CramMd5(SaslCramMd5),
-    External(SaslExternal),
-    Login(SaslLogin),
-    Plain(SaslPlain),
-    Oauthbearer(SaslOauthbearer),
-    Xoauth2(SaslXoauth2),
-    #[cfg(feature = "scram")]
-    ScramSha1(SaslScramSha1),
-    #[cfg(feature = "scram")]
-    ScramSha256(SaslScramSha256),
-    #[cfg(feature = "scram")]
-    ScramSha512(SaslScramSha512),
-}
-
-impl Mechanism {
-    /// The tag naming this mechanism on the wire.
-    fn mechanism(&self) -> SaslMechanism {
-        match self {
-            Self::Anonymous(mechanism) => mechanism.mechanism(),
-            #[cfg(feature = "cram-md5")]
-            Self::CramMd5(mechanism) => mechanism.mechanism(),
-            Self::External(mechanism) => mechanism.mechanism(),
-            Self::Login(mechanism) => mechanism.mechanism(),
-            Self::Plain(mechanism) => mechanism.mechanism(),
-            Self::Oauthbearer(mechanism) => mechanism.mechanism(),
-            Self::Xoauth2(mechanism) => mechanism.mechanism(),
-            #[cfg(feature = "scram")]
-            Self::ScramSha1(mechanism) => mechanism.mechanism(),
-            #[cfg(feature = "scram")]
-            Self::ScramSha256(mechanism) => mechanism.mechanism(),
-            #[cfg(feature = "scram")]
-            Self::ScramSha512(mechanism) => mechanism.mechanism(),
-        }
-    }
-
-    /// Advances the mechanism, normalising its yield and its failure.
-    fn resume(
-        &mut self,
-        arg: SaslArg<'_>,
-    ) -> Result<Option<Vec<u8>>, ManagesieveAuthenticateError> {
-        match self {
-            Self::Anonymous(mechanism) => step(mechanism.resume(arg)).map_err(Into::into),
-            #[cfg(feature = "cram-md5")]
-            Self::CramMd5(mechanism) => step(mechanism.resume(arg)).map_err(Into::into),
-            Self::External(mechanism) => step(mechanism.resume(arg)).map_err(Into::into),
-            Self::Login(mechanism) => step(mechanism.resume(arg)).map_err(Into::into),
-            Self::Plain(mechanism) => step(mechanism.resume(arg)).map_err(Into::into),
-            Self::Oauthbearer(mechanism) => step(mechanism.resume(arg)).map_err(Into::into),
-            Self::Xoauth2(mechanism) => step(mechanism.resume(arg)).map_err(Into::into),
-            #[cfg(feature = "scram")]
-            Self::ScramSha1(mechanism) => step(mechanism.resume(arg)).map_err(Into::into),
-            #[cfg(feature = "scram")]
-            Self::ScramSha256(mechanism) => step(mechanism.resume(arg)).map_err(Into::into),
-            #[cfg(feature = "scram")]
-            Self::ScramSha512(mechanism) => step(mechanism.resume(arg)).map_err(Into::into),
-        }
-    }
-}
-
-/// Turns one mechanism step into the payload it wants written.
+/// Runs the AUTHENTICATE exchange of the mechanism `sasl` describes.
 ///
-/// A mechanism waiting for the server and one that has finished
-/// speaking both answer [`None`], which the framing treats the same
-/// way: it writes nothing of its own.
-fn step<E>(state: SaslCoroutineState<SaslYield, Result<(), E>>) -> Result<Option<Vec<u8>>, E> {
-    match state {
-        SaslCoroutineState::Yielded(SaslYield::WantsWrite(payload)) => Ok(Some(payload)),
-        SaslCoroutineState::Yielded(SaslYield::WantsRead) => Ok(None),
-        SaslCoroutineState::Complete(result) => result.map(|()| None),
+/// Anything converting into a [`Sasl`] is accepted, so a caller passes
+/// the per-mechanism credential struct directly. SCRAM credentials carry
+/// their client nonce, which RFC 5802 wants unpredictable: one left empty
+/// is drawn before anything is written, 18 random bytes asked of the host
+/// in base64, a failure being [`ManagesieveAuthenticateError::Random`].
+/// One given is sent untouched.
+///
+/// The exchange reads a logical line at a time, answering each challenge
+/// before the response is over. The lines read before the command or a
+/// client response is written cannot answer it and are skipped, but for a
+/// BYE, which ends the exchange without writing. A mechanism refusing a
+/// challenge cancels the exchange with the `"*"` string, reads the reply
+/// and fails with the mechanism's error. An OK ending the exchange before
+/// the mechanism sent its credentials, or before a mechanism speaking
+/// second got its challenge, fails with
+/// [`ManagesieveAuthenticateError::UnexpectedOk`]. A failure on the OK
+/// itself (SASL data that is not base64 or that the mechanism refuses, an
+/// end the mechanism refuses) has nothing left to cancel and fails with
+/// [`ManagesieveAuthenticateError::Unverified`]. Returns the capabilities
+/// read back when `opts.ensure_capabilities` asked for them, an empty set
+/// otherwise.
+pub async fn managesieve_authenticate<V: ManagesieveAuthenticateIo>(
+    io: Io<V>,
+    handle: Handle,
+    sasl: impl Into<Sasl>,
+    opts: ManagesieveAuthenticateOptions,
+) -> Result<ManagesieveCapabilities, ManagesieveAuthenticateError> {
+    let mut sasl = sasl.into();
+
+    if let Some(nonce) = scram_nonce_empty(&mut sasl) {
+        debug!("draw scram client nonce");
+        let random = io.random_bytes(NONCE_LEN).await?;
+        *nonce = base64.encode(random).into_bytes();
+    }
+
+    debug!("start mechanism");
+    let name = sasl.mechanism();
+    let mut mechanism = Box::pin(mechanism_run(Io::new(), sasl, &opts));
+    let mut mechanism = SaslPump::new(mechanism.as_mut(), ReadBufferNone::default());
+    let payload = sasl_next(&mut mechanism, None)?.map(SecretBox::from);
+
+    let inline = opts.initial_response && inlines(name);
+    let speaks_second = payload.is_none();
+    let mut challenged = false;
+
+    let (initial_response, mut pending) = match payload {
+        Some(payload) if inline => (Some(payload), None),
+        payload => (None, payload),
+    };
+
+    let cmd = ManagesieveAuthenticateCommand {
+        mechanism: name,
+        initial_response,
+    };
+
+    if managesieve_drain(io, handle).await {
+        debug!("session closed before the command, not sending it");
+    } else {
+        debug!("send auth");
+        write(io, handle, cmd.into()).await?;
+    }
+
+    let completion = loop {
+        debug!("read challenge");
+        let mut taken = 0;
+
+        let line = match managesieve_line_read(io, handle, &mut taken, false).await? {
+            ManagesieveLine::Completion(completion) => break completion,
+            ManagesieveLine::Data(line) => line,
+        };
+
+        let Some(challenge) = line.string(0) else {
+            return Err(ManagesieveAuthenticateError::InvalidChallenge);
+        };
+
+        let payload = match pending.take() {
+            Some(payload) => Ok(Some(payload)),
+            None => {
+                challenged = true;
+
+                match base64.decode(challenge) {
+                    Ok(challenge) => sasl_next(&mut mechanism, Some(SaslAnswer::Input(challenge)))
+                        .map(|payload| payload.map(SecretBox::from)),
+                    Err(_) => Err(ManagesieveAuthenticateError::InvalidBase64),
+                }
+            }
+        };
+
+        let payload = match payload {
+            Ok(payload) => payload,
+            Err(err) => return Err(managesieve_auth_cancel(io, handle, err).await),
+        };
+
+        if managesieve_drain(io, handle).await {
+            debug!("session closed before the client response, not sending it");
+            continue;
+        }
+
+        let payload = payload.as_ref().map(ExposeSecret::expose_secret);
+
+        debug!("send auth response");
+        write(io, handle, client_response(payload.unwrap_or_default())).await?;
+    };
+
+    if completion.status != ManagesieveStatus::Ok {
+        return Err(ManagesieveAuthenticateError::Rejected(completion));
+    }
+
+    if pending.is_some() || (speaks_second && !challenged) {
+        return Err(ManagesieveAuthenticateError::UnexpectedOk);
+    }
+
+    let verified = match &completion.code {
+        Some(ManagesieveResponseCode::Sasl(data)) => match base64.decode(data) {
+            Ok(data) => sasl_next(&mut mechanism, Some(SaslAnswer::Input(data))),
+            Err(_) => Err(ManagesieveAuthenticateError::InvalidBase64),
+        },
+        _ => Ok(None),
+    };
+
+    if let Err(err) = verified.and_then(|_| sasl_next(&mut mechanism, Some(SaslAnswer::Done))) {
+        debug!("final answer refused, session not verified");
+        return Err(ManagesieveAuthenticateError::Unverified(Box::new(err)));
+    }
+
+    let capabilities = match opts.ensure_capabilities {
+        true => {
+            debug!("fetch capabilities");
+            managesieve_capability_get(io, handle).await?
+        }
+        false => ManagesieveCapabilities::default(),
+    };
+
+    debug!("authenticated");
+    Ok(capabilities)
+}
+
+/// Whether a mechanism's first payload may go inline with the command.
+///
+/// draft-murchison-sasl-login is server-first, prompting for the
+/// username, even though io-sasl computes that username without a
+/// challenge. Inlining it would be an initial response for a mechanism
+/// sending data in the initial challenge, which RFC 5804 section 2.1
+/// tells servers to reject.
+fn inlines(mechanism: SaslMechanism) -> bool {
+    mechanism != SaslMechanism::Login
+}
+
+/// The nonce of SCRAM credentials left empty, to draw.
+fn scram_nonce_empty(sasl: &mut Sasl) -> Option<&mut Vec<u8>> {
+    match sasl {
+        #[cfg(feature = "scram")]
+        Sasl::ScramSha1(creds) | Sasl::ScramSha256(creds) | Sasl::ScramSha512(creds)
+            if creds.nonce.is_empty() =>
+        {
+            Some(&mut creds.nonce)
+        }
+        _ => None,
+    }
+}
+
+/// Writes `bytes`, a failure of the host being one of the exchange.
+async fn write<V: ManagesieveIo>(
+    io: Io<V>,
+    handle: Handle,
+    bytes: Vec<u8>,
+) -> Result<(), ManagesieveAuthenticateError> {
+    io.write_owned(handle, bytes)
+        .await
+        .map_err(ManagesieveCommandSendError::from)?;
+
+    Ok(())
+}
+
+/// Frames a client response: base64, then a ManageSieve string.
+fn client_response(payload: &[u8]) -> Vec<u8> {
+    let mut bytes = string(base64.encode(payload).as_bytes());
+    bytes.extend_from_slice(b"\r\n");
+    bytes
+}
+
+/// Sends the `"*"` cancelling the exchange and reads the reply, then
+/// gives back `err`, the failure of the mechanism that refused, whatever
+/// the reply.
+///
+/// The reply itself is thrown away: what the caller needs is why the
+/// mechanism refused, and reading it is only what leaves the session
+/// usable. The lines read before the `"*"` is written answer nothing and
+/// are skipped, but for a BYE, which is read as the reply without
+/// writing. A cancellation not written, or a reply not read whole (the
+/// connection dying, a line that does not parse, a reply past
+/// [`MAX_RESPONSE`] bytes), gives back
+/// [`ManagesieveAuthenticateError::CancelFailed`] around `err`: the
+/// stream is out of step.
+async fn managesieve_auth_cancel<V: ManagesieveIo>(
+    io: Io<V>,
+    handle: Handle,
+    err: ManagesieveAuthenticateError,
+) -> ManagesieveAuthenticateError {
+    let failed = |err, cause| {
+        debug!("cancellation failed: {cause}");
+
+        ManagesieveAuthenticateError::CancelFailed {
+            failure: Box::new(err),
+            cause,
+        }
+    };
+
+    debug!("cancel exchange");
+
+    if managesieve_drain(io, handle).await {
+        debug!("session closed before the cancellation, not sending it");
+    } else if let Err(cause) = io.write_owned(handle, b"\"*\"\r\n".to_vec()).await {
+        return failed(err, cause.into());
+    }
+
+    debug!("read cancellation reply");
+    let mut taken = 0;
+
+    loop {
+        match managesieve_line_read(io, handle, &mut taken, false).await {
+            Ok(ManagesieveLine::Completion(_)) => return err,
+            Ok(ManagesieveLine::Data(_)) if taken >= MAX_RESPONSE => {
+                return failed(err, ManagesieveCommandSendError::ResponseTooLarge);
+            }
+            Ok(ManagesieveLine::Data(_)) => continue,
+            Err(cause) => return failed(err, cause),
+        }
+    }
+}
+
+/// Runs the mechanism `sasl` describes, normalising its failure.
+///
+/// The Kerberos relays are refused as unsupported, and so is whatever
+/// io-sasl gains under a feature this crate does not enable but another
+/// crate in the build does.
+async fn mechanism_run(
+    io: Io<SaslExchange>,
+    sasl: Sasl,
+    #[cfg_attr(not(feature = "scram"), allow(unused_variables))]
+    opts: &ManagesieveAuthenticateOptions,
+) -> Result<(), ManagesieveAuthenticateError> {
+    match sasl {
+        Sasl::Anonymous(creds) => sasl_anonymous(io, creds).await?,
+        #[cfg(feature = "cram-md5")]
+        Sasl::CramMd5(creds) => sasl_cram_md5(io, creds).await?,
+        Sasl::External(creds) => sasl_external(io, creds).await?,
+        Sasl::Login(creds) => sasl_login(io, creds).await?,
+        Sasl::Plain(creds) => sasl_plain(io, creds).await?,
+        Sasl::Oauthbearer(creds) => sasl_oauthbearer(io, creds).await?,
+        Sasl::Xoauth2(creds) => sasl_xoauth2(io, creds).await?,
+        #[cfg(feature = "scram")]
+        Sasl::ScramSha1(creds) => sasl_scram_sha_1(io, creds, opts.scram()).await?,
+        #[cfg(feature = "scram")]
+        Sasl::ScramSha256(creds) => sasl_scram_sha_256(io, creds, opts.scram()).await?,
+        #[cfg(feature = "scram")]
+        Sasl::ScramSha512(creds) => sasl_scram_sha_512(io, creds, opts.scram()).await?,
+        sasl => {
+            let mechanism = sasl.mechanism();
+            return Err(ManagesieveAuthenticateError::UnsupportedMechanism(
+                mechanism,
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Gives `answer` to the mechanism, `None` to start it, and runs it to
+/// the payload it wants written.
+///
+/// A mechanism waiting for the server and one that has finished speaking
+/// both answer [`None`], which the framing treats the same way: it writes
+/// nothing of its own.
+fn sasl_next<F>(
+    mechanism: &mut SaslPump<'_, F>,
+    answer: Option<SaslAnswer>,
+) -> Result<Option<Vec<u8>>, ManagesieveAuthenticateError>
+where
+    F: Future<Output = Result<(), ManagesieveAuthenticateError>>,
+{
+    if let Some((asked, answer)) = mechanism.answer().zip(answer) {
+        asked.reply(answer);
+    }
+
+    match mechanism.resume() {
+        PumpState::Yielded { request, .. } => match request {
+            SaslResponse::Send(payload) => Ok(Some(payload)),
+            SaslResponse::Wait => Ok(None),
+        },
+        PumpState::Complete(result) => result.map(|()| None),
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::{format, string::String, vec::Vec};
+    use alloc::format;
 
-    use io_sasl::{
-        login::SaslLoginCreds, rfc4616::plain::SaslPlainCreds, rfc4752::gssapi::SaslGssapiCreds,
-    };
-    use secrecy::SecretString;
+    use io_sasl::mechanism::SaslMechanism;
 
-    use crate::rfc5804::authenticate::*;
-
-    #[test]
-    fn initial_response_success_returns_ok() {
-        let opts = ManagesieveAuthenticateOptions {
-            initial_response: true,
-            ..Default::default()
-        };
-
-        let mut auth = ManagesieveAuthenticate::new(plain(), opts);
-
-        let bytes = expect_wants_write(&mut auth, None);
-        assert_eq!(
-            bytes,
-            b"AUTHENTICATE \"PLAIN\" \"AGFsaWNlAHNlY3JldA==\"\r\n"
-        );
-
-        expect_wants_read(&mut auth);
-        expect_complete_ok(&mut auth, b"OK\r\n");
-    }
-
-    #[test]
-    fn plain_without_initial_response_answers_the_empty_challenge() {
-        let mut auth = ManagesieveAuthenticate::new(plain(), Default::default());
-
-        let bytes = expect_wants_write(&mut auth, None);
-        assert_eq!(bytes, b"AUTHENTICATE \"PLAIN\"\r\n");
-
-        expect_wants_read(&mut auth);
-
-        let creds = expect_wants_write(&mut auth, Some(b"\"\"\r\n"));
-        assert_eq!(creds, b"\"AGFsaWNlAHNlY3JldA==\"\r\n");
-
-        expect_wants_read(&mut auth);
-        expect_complete_ok(&mut auth, b"OK\r\n");
-    }
-
-    #[test]
-    fn a_read_carrying_more_than_one_line_is_drained_before_asking_for_another() {
-        let mut auth = ManagesieveAuthenticate::new(plain(), Default::default());
-
-        expect_wants_write(&mut auth, None);
-        expect_wants_read(&mut auth);
-
-        // NOTE: the empty challenge and the completion arrive in one
-        // read, which a server has no reason to do and a proxy or a
-        // test double very well might.
-        let creds = expect_wants_write(&mut auth, Some(b"\"\"\r\nOK\r\n"));
-        assert_eq!(creds, b"\"AGFsaWNlAHNlY3JldA==\"\r\n");
-
-        // NOTE: the completion is already buffered, so the exchange
-        // ends here rather than waiting for bytes nobody will send.
-        match auth.resume(None) {
-            ManagesieveCoroutineState::Complete(Ok(_)) => {}
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    #[test]
-    fn an_ok_before_the_credentials_returns_unexpected_ok_error() {
-        let mut auth = ManagesieveAuthenticate::new(plain(), Default::default());
-        expect_wants_write(&mut auth, None);
-        expect_wants_read(&mut auth);
-
-        let err = expect_complete_err(&mut auth, b"OK\r\n");
-        assert!(matches!(err, ManagesieveAuthenticateError::UnexpectedOk));
-    }
-
-    #[test]
-    fn rejected_returns_rejected_error() {
-        let opts = ManagesieveAuthenticateOptions {
-            initial_response: true,
-            ..Default::default()
-        };
-
-        let mut auth = ManagesieveAuthenticate::new(plain(), opts);
-        expect_wants_write(&mut auth, None);
-        expect_wants_read(&mut auth);
-
-        let err = expect_complete_err(&mut auth, b"NO (ENCRYPT-NEEDED) \"Use TLS\"\r\n");
-        let ManagesieveAuthenticateError::Rejected(completion) = err else {
-            panic!("expected Rejected, got {err:?}");
-        };
-
-        assert_eq!(
-            completion.code,
-            Some(ManagesieveResponseCode::EncryptNeeded)
-        );
-    }
-
-    #[test]
-    fn an_extra_challenge_cancels_the_exchange_and_reports_the_mechanism() {
-        let opts = ManagesieveAuthenticateOptions {
-            initial_response: true,
-            ..Default::default()
-        };
-
-        let mut auth = ManagesieveAuthenticate::new(plain(), opts);
-        expect_wants_write(&mut auth, None);
-        expect_wants_read(&mut auth);
-
-        // NOTE: PLAIN has nothing left to answer once its credentials
-        // went inline, so the refusal is the mechanism's; the exchange
-        // is cancelled with the "*" string RFC 5804 section 2.1 gives
-        // clients, which leaves the session usable.
-        let cancel = expect_wants_write(&mut auth, Some(b"\"\"\r\n"));
-        assert_eq!(cancel, b"\"*\"\r\n");
-
-        expect_wants_read(&mut auth);
-
-        let err = expect_complete_err(&mut auth, b"NO \"Authentication aborted\"\r\n");
-        assert!(matches!(
-            err,
-            ManagesieveAuthenticateError::Plain(SaslPlainError::UnexpectedChallenge)
-        ));
-    }
-
-    #[test]
-    fn ensure_capabilities_reads_them_back() {
-        let opts = ManagesieveAuthenticateOptions {
-            initial_response: true,
-            ensure_capabilities: true,
-            #[cfg(feature = "scram")]
-            scram: Default::default(),
-        };
-
-        let mut auth = ManagesieveAuthenticate::new(plain(), opts);
-        expect_wants_write(&mut auth, None);
-        expect_wants_read(&mut auth);
-
-        let command = expect_wants_write(&mut auth, Some(b"OK\r\n"));
-        assert_eq!(command, b"CAPABILITY\r\n");
-
-        expect_wants_read(&mut auth);
-
-        let reply = b"\"OWNER\" \"alice@example.org\"\r\nOK\r\n";
-        let capabilities = expect_complete_ok(&mut auth, reply);
-
-        assert_eq!(capabilities.owner().unwrap(), "alice@example.org");
-    }
-
-    #[test]
-    fn a_malformed_challenge_returns_invalid_base64_error() {
-        let mut auth = ManagesieveAuthenticate::new(login(), Default::default());
-        expect_wants_write(&mut auth, None);
-        expect_wants_read(&mut auth);
-
-        // NOTE: LOGIN speaks second here, so the challenge is fed to the
-        // mechanism and has to decode first.
-        expect_wants_write(&mut auth, Some(b"\"VXNlcm5hbWU6\"\r\n"));
-        expect_wants_read(&mut auth);
-
-        let cancel = expect_wants_write(&mut auth, Some(b"\"not base64!!\"\r\n"));
-        assert_eq!(cancel, b"\"*\"\r\n");
-
-        expect_wants_read(&mut auth);
-
-        let err = expect_complete_err(&mut auth, b"NO \"aborted\"\r\n");
-        assert!(matches!(err, ManagesieveAuthenticateError::InvalidBase64));
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let mut auth = ManagesieveAuthenticate::new(plain(), Default::default());
-        expect_wants_write(&mut auth, None);
-        expect_wants_read(&mut auth);
-
-        let err = expect_complete_err(&mut auth, b"");
-        assert!(matches!(
-            err,
-            ManagesieveAuthenticateError::Send(ManagesieveCommandSendError::Eof)
-        ));
-    }
+    use crate::rfc5804::authenticate::ManagesieveAuthenticateCommand;
 
     #[test]
     fn the_command_keeps_its_initial_response_out_of_debug() {
@@ -898,118 +776,5 @@ mod tests {
         let secret = format!("{:?}", b"secret");
 
         assert!(!debug.contains(secret.trim_matches(['[', ']'])), "{debug}");
-    }
-
-    #[test]
-    fn resuming_after_an_unsupported_mechanism_returns_completed_error() {
-        let creds = SaslGssapiCreds {
-            token: b"token".to_vec(),
-        };
-
-        let mut auth = ManagesieveAuthenticate::new(creds, Default::default());
-
-        let err = match auth.resume(None) {
-            ManagesieveCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        };
-
-        assert!(matches!(
-            err,
-            ManagesieveAuthenticateError::UnsupportedMechanism(SaslMechanism::Gssapi)
-        ));
-
-        let err = match auth.resume(None) {
-            ManagesieveCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        };
-
-        assert!(matches!(err, ManagesieveAuthenticateError::Completed));
-    }
-
-    #[test]
-    fn resuming_after_a_cancelled_exchange_returns_completed_error() {
-        let opts = ManagesieveAuthenticateOptions {
-            initial_response: true,
-            ..Default::default()
-        };
-
-        let mut auth = ManagesieveAuthenticate::new(plain(), opts);
-        expect_wants_write(&mut auth, None);
-        expect_wants_read(&mut auth);
-        expect_wants_write(&mut auth, Some(b"\"\"\r\n"));
-        expect_wants_read(&mut auth);
-        let err = expect_complete_err(&mut auth, b"NO \"aborted\"\r\n");
-        assert!(matches!(
-            err,
-            ManagesieveAuthenticateError::Plain(SaslPlainError::UnexpectedChallenge)
-        ));
-
-        let err = expect_complete_err(&mut auth, b"NO \"aborted\"\r\n");
-        assert!(matches!(err, ManagesieveAuthenticateError::Completed));
-    }
-
-    #[test]
-    fn resuming_after_success_returns_completed_error() {
-        let opts = ManagesieveAuthenticateOptions {
-            initial_response: true,
-            ..Default::default()
-        };
-
-        let mut auth = ManagesieveAuthenticate::new(plain(), opts);
-        expect_wants_write(&mut auth, None);
-        expect_wants_read(&mut auth);
-        expect_complete_ok(&mut auth, b"OK\r\n");
-
-        let err = expect_complete_err(&mut auth, b"OK\r\n");
-        assert!(matches!(err, ManagesieveAuthenticateError::Completed));
-    }
-
-    fn plain() -> SaslPlainCreds {
-        SaslPlainCreds {
-            authzid: None,
-            authcid: String::from("alice"),
-            passwd: SecretString::from("secret"),
-        }
-    }
-
-    fn login() -> SaslLoginCreds {
-        SaslLoginCreds {
-            username: String::from("alice"),
-            password: SecretString::from("secret"),
-        }
-    }
-
-    fn expect_wants_write(cor: &mut ManagesieveAuthenticate, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ManagesieveAuthenticate) {
-        match cor.resume(None) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(
-        cor: &mut ManagesieveAuthenticate,
-        reply: &[u8],
-    ) -> ManagesieveCapabilities {
-        match cor.resume(Some(reply)) {
-            ManagesieveCoroutineState::Complete(Ok(capabilities)) => capabilities,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ManagesieveAuthenticate,
-        reply: &[u8],
-    ) -> ManagesieveAuthenticateError {
-        match cor.resume(Some(reply)) {
-            ManagesieveCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
     }
 }

@@ -64,14 +64,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "io-free"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-free?branch=master#2b6c38eac2506d8989aca6d1cd994dd6986d8a8b"
+
+[[package]]
 name = "io-managesieve"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "base64",
+ "io-free",
+ "io-net",
+ "io-random",
  "io-sasl",
  "log",
  "secrecy",
- "thiserror",
 ]
 
 [[package]]
@@ -79,17 +86,35 @@ name = "io-managesieve-fuzz"
 version = "0.0.0"
 dependencies = [
  "arbitrary",
+ "io-free",
  "io-managesieve",
+ "io-net",
  "io-sasl",
  "libfuzzer-sys",
 ]
 
 [[package]]
+name = "io-net"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-net?branch=master#0f97a92d90a4729e8025904fd48b141738e3d796"
+dependencies = [
+ "io-free",
+]
+
+[[package]]
+name = "io-random"
+version = "0.1.0"
+source = "git+https://github.com/pimalaya/io-random?branch=master#9b68e8591bbe0475b0860e6f8bc7d771485ab8fc"
+dependencies = [
+ "io-free",
+]
+
+[[package]]
 name = "io-sasl"
 version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b74074034a8b5a55a08c4effb9d71c64ecea0617865cdcecde04721ffd877075"
+source = "git+https://github.com/pimalaya/io-sasl?branch=master#812853fece9ff195572b6350837151317298c556"
 dependencies = [
+ "io-free",
  "log",
  "secrecy",
  "thiserror",

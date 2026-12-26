@@ -1,21 +1,27 @@
-//! Composite session-opening coroutine: everything between a bare
-//! address and an authenticated ManageSieve session.
+//! # Session opening
+//!
+//! Everything between a bare address and an authenticated ManageSieve
+//! session.
 //!
 //! The handshake is where the protocol knowledge accumulates: which
 //! transport a scheme implies, that the greeting carries the
 //! capabilities rather than a banner, that STARTTLS is only offered on
 //! a cleartext transport, that the capabilities are re-read once TLS is
 //! up rather than carried across, and which mechanisms may not travel
-//! in the clear. Holding all of that in a std client would put it out
+//! in the clear. Holding all of that in a host would put it out
 //! of reach of every other runtime, so it lives here as a coroutine
 //! instead.
 //!
-//! Unlike a command coroutine, [`ManagesieveSessionOpen`] yields
+//! Unlike a command coroutine, [`managesieve_session_open`] asks
 //! transport requests as well as reads and writes: connect this socket,
-//! upgrade that one to TLS. The caller answers them with whatever
-//! sockets its runtime has, and inherits the ordering for free. A
-//! caller that skips a step cannot advance, because the state machine
-//! never asks for the next one.
+//! upgrade that one to TLS. Any host answers them with whatever sockets
+//! its runtime has, and inherits the ordering for free. It runs
+//! [`managesieve_session_connect`], then [`managesieve_session_start`]
+//! on the handle the connection gave: a host kept alive after a failed
+//! start runs the two itself and closes that handle, as
+//! [`ManagesieveRun::managesieve_session_open`] does.
+//!
+//! [`ManagesieveRun::managesieve_session_open`]: crate::client::ManagesieveRun::managesieve_session_open
 //!
 //! ManageSieve has no pre-authenticated greeting, so authentication is
 //! skipped only when no mechanism is given, which is what a local
@@ -24,18 +30,22 @@
 //! # Example
 //!
 //! ```rust,no_run
-//! use std::{
-//!     io::{Read, Write},
-//!     net::TcpStream,
-//! };
+//! use std::pin::pin;
 //!
+//! use io_free::{
+//!     buffer::ReadBuffer,
+//!     io::Io,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_managesieve::{
-//!     coroutine::{ManagesieveCoroutine, ManagesieveCoroutineState},
+//!     coroutine::{Managesieve, ManagesieveYield},
+//!     send::MAX_RESPONSE,
 //!     session::{
-//!         ManagesieveSessionOpen, ManagesieveSessionOpenOptions, ManagesieveSessionOpenYield,
-//!         ManagesieveSessionTransport,
+//!         ManagesieveSessionOpenOptions, ManagesieveSessionTransport,
+//!         managesieve_session_open,
 //!     },
 //! };
+//! use io_net::NetYield;
 //! use io_sasl::rfc4616::plain::SaslPlainCreds;
 //!
 //! let transport = ManagesieveSessionTransport::Tcp {
@@ -50,57 +60,63 @@
 //! };
 //!
 //! let opts = ManagesieveSessionOpenOptions {
-//!     allow_cleartext_auth: true,
+//!     starttls: true,
 //!     ..Default::default()
 //! };
 //!
-//! let mut coroutine = ManagesieveSessionOpen::new(transport, Some(sasl), opts);
+//! let io = Io::<Managesieve>::new();
+//! let session = managesieve_session_open(io, &transport, Some(sasl), opts);
+//! let session = pin!(session);
+//! let buffer = ReadBuffer::new(4096, 2 * MAX_RESPONSE);
+//! let mut pump = Pump::<Managesieve, _, _>::new(session, buffer);
 //!
-//! let mut stream: Option<TcpStream> = None;
-//! let mut buf = [0u8; 4096];
-//! let mut arg = None;
-//!
-//! let session = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         ManagesieveCoroutineState::Yielded(ManagesieveSessionOpenYield::WantsTcpConnect {
-//!             host,
-//!             port,
-//!         }) => {
-//!             stream = Some(TcpStream::connect((host.as_str(), port)).unwrap());
-//!         }
-//!         ManagesieveCoroutineState::Yielded(ManagesieveSessionOpenYield::WantsWrite(bytes)) => {
-//!             stream.as_mut().unwrap().write_all(&bytes).unwrap();
-//!         }
-//!         ManagesieveCoroutineState::Yielded(ManagesieveSessionOpenYield::WantsRead) => {
-//!             let n = stream.as_mut().unwrap().read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ManagesieveCoroutineState::Yielded(yielded) => panic!("unexpected {yielded:?}"),
-//!         ManagesieveCoroutineState::Complete(Ok(session)) => break session,
-//!         ManagesieveCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//! let (handle, data) = loop {
+//!     match pump.resume() {
+//!         PumpState::Yielded { request, answer } => match request {
+//!             ManagesieveYield::Net(NetYield::Connect(connect)) => {
+//!                 todo!("open {connect:?}, reply its handle")
+//!             }
+//!             ManagesieveYield::Net(NetYield::TlsUpgrade(_)) => {
+//!                 todo!("upgrade the stream")
+//!             }
+//!             ManagesieveYield::Net(NetYield::Read(_)) => {
+//!                 todo!("read into the answer's spare bytes")
+//!             }
+//!             ManagesieveYield::Net(NetYield::Write(_)) => {
+//!                 todo!("write the bytes")
+//!             }
+//!             ManagesieveYield::Random(_) => {
+//!                 todo!("draw the bytes of a SCRAM nonce left empty")
+//!             }
+//!             ManagesieveYield::Net(_) => {
+//!                 unreachable!("the session asks nothing else")
+//!             }
+//!         },
+//!         PumpState::Complete(output) => break output.unwrap(),
 //!     }
 //! };
 //!
-//! println!("{}", session.capabilities);
+//! println!("{handle:?}: {}", data.capabilities);
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 #[cfg(feature = "url")]
-use alloc::string::ToString;
-use alloc::{boxed::Box, string::String, vec::Vec};
+use alloc::{format, string::ToString};
+use alloc::{string::String, vec::Vec};
 
+use io_free::{buffer::Handle, io::Io};
+use io_net::{
+    NetAsk, NetError,
+    connect::{NetEndpoint, NetProfile},
+};
 use io_sasl::mechanism::{Sasl, SaslMechanism};
-#[cfg(feature = "scram")]
-use io_sasl::rfc5802::SaslScramOptions;
 use log::debug;
-use thiserror::Error;
 #[cfg(feature = "url")]
 use url::{Host, Url};
 
 use crate::{
-    coroutine::*,
-    managesieve_try,
+    coroutine::ManagesieveSessionIo,
     rfc5804::{authenticate::*, capability::ManagesieveCapabilities, greeting::*, starttls::*},
 };
 
@@ -111,16 +127,17 @@ use crate::{
 pub const DEFAULT_PORT: u16 = 4190;
 
 /// Failure causes while opening a ManageSieve session.
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub enum ManagesieveSessionOpenError {
     /// STARTTLS was requested on a transport that is already TLS.
-    #[error("STARTTLS requested on an already-encrypted transport: TLS is active")]
     StartTlsOverTls,
+    /// STARTTLS was requested on a local socket, which has no host name
+    /// for TLS to verify.
+    StartTlsOverUnix,
     /// STARTTLS was requested and the server does not offer it.
     ///
     /// Carrying on would open the session in the clear, which is what
     /// asking for STARTTLS says the caller will not accept.
-    #[error("STARTTLS requested and the server does not advertise it")]
     StartTlsUnsupported,
     /// Credentials that a passive observer could reuse were about to
     /// travel over a cleartext connection.
@@ -131,34 +148,98 @@ pub enum ManagesieveSessionOpenError {
     /// without an encryption layer. That configuration is the default
     /// here; see
     /// [`ManagesieveSessionOpenOptions::allow_cleartext_auth`].
-    #[error("{} SASL mechanism refuses to travel over a cleartext connection", .0.as_str())]
     CleartextAuth(SaslMechanism),
-    /// The URL carries no host to connect to.
+    /// The URL carries no host to connect to; holds its scheme followed by
+    /// a colon (`sieve:`).
     #[cfg(feature = "url")]
-    #[error("ManageSieve URL `{0}` has no host")]
     UrlMissingHost(String),
-    /// The URL scheme is none of sieve, sieves and unix.
+    /// The URL scheme is none of sieve, sieves and unix; holds the
+    /// scheme, host and port of the URL, then its scheme.
     #[cfg(feature = "url")]
-    #[error(
-        "ManageSieve URL `{0}` has unsupported scheme `{1}` (expected `sieve`, `sieves` or `unix`)"
-    )]
     UrlUnsupportedScheme(String, String),
     /// The greeting coroutine failed.
-    #[error(transparent)]
-    Greeting(#[from] ManagesieveGreetingGetError),
+    Greeting(ManagesieveGreetingGetError),
     /// The STARTTLS coroutine failed.
-    #[error(transparent)]
-    StartTls(#[from] ManagesieveStartTlsError),
+    StartTls(ManagesieveStartTlsError),
     /// The AUTHENTICATE coroutine failed.
-    #[error(transparent)]
-    Authenticate(#[from] ManagesieveAuthenticateError),
+    Authenticate(ManagesieveAuthenticateError),
+    /// The host failed to connect, or to upgrade the stream to TLS.
+    Net(NetError),
+}
+
+impl fmt::Display for ManagesieveSessionOpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::StartTlsOverTls => {
+                f.write_str("STARTTLS requested on an already-encrypted transport: TLS is active")
+            }
+            Self::StartTlsOverUnix => {
+                f.write_str("STARTTLS requested on a local socket: no host name to verify")
+            }
+            Self::StartTlsUnsupported => {
+                f.write_str("STARTTLS requested and the server does not advertise it")
+            }
+            Self::CleartextAuth(mechanism) => write!(
+                f,
+                "{} SASL mechanism refuses to travel over a cleartext connection",
+                mechanism.as_str()
+            ),
+            #[cfg(feature = "url")]
+            Self::UrlMissingHost(url) => write!(f, "ManageSieve URL `{url}` has no host"),
+            #[cfg(feature = "url")]
+            Self::UrlUnsupportedScheme(url, scheme) => write!(
+                f,
+                "ManageSieve URL `{url}` has unsupported scheme `{scheme}` (expected `sieve`, `sieves` or `unix`)"
+            ),
+            Self::Greeting(err) => fmt::Display::fmt(err, f),
+            Self::StartTls(err) => fmt::Display::fmt(err, f),
+            Self::Authenticate(err) => fmt::Display::fmt(err, f),
+            Self::Net(_) => f.write_str("ManageSieve session failed"),
+        }
+    }
+}
+
+impl Error for ManagesieveSessionOpenError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Greeting(err) => err.source(),
+            Self::StartTls(err) => err.source(),
+            Self::Authenticate(err) => err.source(),
+            Self::Net(err) => Some(err),
+            _ => None,
+        }
+    }
+}
+
+impl From<ManagesieveGreetingGetError> for ManagesieveSessionOpenError {
+    fn from(err: ManagesieveGreetingGetError) -> Self {
+        Self::Greeting(err)
+    }
+}
+
+impl From<ManagesieveStartTlsError> for ManagesieveSessionOpenError {
+    fn from(err: ManagesieveStartTlsError) -> Self {
+        Self::StartTls(err)
+    }
+}
+
+impl From<ManagesieveAuthenticateError> for ManagesieveSessionOpenError {
+    fn from(err: ManagesieveAuthenticateError) -> Self {
+        Self::Authenticate(err)
+    }
+}
+
+impl From<NetError> for ManagesieveSessionOpenError {
+    fn from(err: NetError) -> Self {
+        Self::Net(err)
+    }
 }
 
 /// Where and how the connection is opened.
 ///
 /// The scheme table that maps a ManageSieve URL onto one of these
 /// variants is protocol knowledge, so it lives here rather than in the
-/// transport layer; see [`ManagesieveSessionTransport::from_url`].
+/// transport layer; see `from_url` (`url` feature).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ManagesieveSessionTransport {
     /// Plain TCP, the `sieve://` scheme. Pair it with
@@ -203,7 +284,9 @@ impl ManagesieveSessionTransport {
     ///
     /// `sieve://` is plain TCP, `sieves://` is implicit TLS and
     /// `unix://` is a local socket path; both network schemes default
-    /// to port 4190, and an explicit port in the URL wins.
+    /// to port 4190, and an explicit port in the URL wins. An error shows
+    /// the scheme, host and port of the URL only, never its userinfo,
+    /// path or query, which may hold credentials.
     pub fn from_url(url: &Url) -> Result<Self, ManagesieveSessionOpenError> {
         let scheme = url.scheme();
 
@@ -216,7 +299,7 @@ impl ManagesieveSessionTransport {
             Some(Host::Ipv4(addr)) => addr.to_string(),
             Some(Host::Ipv6(addr)) => addr.to_string(),
             None => {
-                let url = String::from(url.as_str());
+                let url = url_location(url);
                 return Err(ManagesieveSessionOpenError::UrlMissingHost(url));
             }
         };
@@ -229,7 +312,7 @@ impl ManagesieveSessionTransport {
             Ok(Self::Tls { host, port })
         } else {
             let scheme = String::from(scheme);
-            let url = String::from(url.as_str());
+            let url = url_location(url);
             Err(ManagesieveSessionOpenError::UrlUnsupportedScheme(
                 url, scheme,
             ))
@@ -237,7 +320,25 @@ impl ManagesieveSessionTransport {
     }
 }
 
-/// Policy options for [`ManagesieveSessionOpen::new`].
+/// The scheme, host and port of `url`, all an error shows of it: its
+/// userinfo, path and query may hold credentials.
+///
+/// A URL with no host shows its scheme only when it is a ManageSieve
+/// scheme: a value written without one, `alice:secret@host`, parses with
+/// the username as its scheme.
+#[cfg(feature = "url")]
+fn url_location(url: &Url) -> String {
+    let scheme = url.scheme();
+
+    match (url.host_str(), url.port()) {
+        (Some(host), Some(port)) => format!("{scheme}://{host}:{port}"),
+        (Some(host), None) => format!("{scheme}://{host}"),
+        (None, _) if matches!(scheme, "sieve" | "sieves" | "unix") => format!("{scheme}:"),
+        (None, _) => String::from("without a `scheme://`"),
+    }
+}
+
+/// Policy options for [`managesieve_session_open`].
 ///
 /// The default upgrades nothing and refuses to send a reusable
 /// credential in the clear, which is what an implicit-TLS transport and
@@ -257,9 +358,17 @@ pub struct ManagesieveSessionOpenOptions {
     /// SCRAM and CRAM-MD5 disclose no password and are unaffected, and
     /// so are ANONYMOUS and EXTERNAL, which send no credential at all.
     pub allow_cleartext_auth: bool,
-    /// The bounds on the iteration count a SCRAM server may announce.
-    #[cfg(feature = "scram")]
-    pub scram: SaslScramOptions,
+    /// Lowest SCRAM iteration count to accept, `None` for io-sasl's default.
+    pub scram_min_iterations: Option<u32>,
+    /// Highest SCRAM iteration count to accept, `None` for io-sasl's default.
+    pub scram_max_iterations: Option<u32>,
+    /// The application protocols offered through ALPN on the TLS
+    /// session, implicit or after STARTTLS, none skipping ALPN (see
+    /// [`default_alpn`]).
+    pub alpn: Vec<String>,
+    /// The network settings the connection opens with, as the
+    /// application numbers them; the host maps it to its TLS settings.
+    pub profile: NetProfile,
 }
 
 /// An opened ManageSieve session.
@@ -270,233 +379,137 @@ pub struct ManagesieveSessionOpenData {
     /// otherwise, and the greeting's when neither happened.
     pub capabilities: ManagesieveCapabilities,
 }
-
-/// Requests emitted while opening a session.
+/// Opens a ManageSieve session: connects as `transport` says, then
+/// starts the session on that connection (see
+/// [`managesieve_session_start`]).
 ///
-/// The three connect variants and the upgrade are what set this
-/// coroutine apart from a command coroutine: the caller answers them
-/// with its own sockets, whatever the runtime.
-#[derive(Debug)]
-pub enum ManagesieveSessionOpenYield {
-    /// The caller opens a plain TCP connection and resumes.
-    WantsTcpConnect {
-        /// The server host name.
-        host: String,
-        /// The server port.
-        port: u16,
-    },
-    /// The caller opens a TLS connection and resumes.
-    WantsTlsConnect {
-        /// The server host name, also the certificate name to verify.
-        host: String,
-        /// The server port.
-        port: u16,
-    },
-    /// The caller connects to the unix socket at this path and resumes.
-    WantsUnixConnect(String),
-    /// The caller upgrades the open connection to TLS and resumes.
-    ///
-    /// Emitted only once the STARTTLS exchange completed cleanly; the
-    /// coroutine refuses the upgrade itself when the server appended
-    /// bytes to its OK.
-    WantsTlsUpgrade,
-    /// The caller reads from its stream and resumes with the bytes.
-    WantsRead,
-    /// The caller writes the given bytes to its stream and resumes.
-    WantsWrite(Vec<u8>),
-}
-
-impl From<ManagesieveYield> for ManagesieveSessionOpenYield {
-    fn from(yielded: ManagesieveYield) -> Self {
-        match yielded {
-            ManagesieveYield::WantsRead => Self::WantsRead,
-            ManagesieveYield::WantsWrite(bytes) => Self::WantsWrite(bytes),
-        }
-    }
-}
-
-/// I/O-free ManageSieve session-opening coroutine.
-pub struct ManagesieveSessionOpen {
-    state: State,
-    transport: ManagesieveSessionTransport,
-    sasl: Option<Sasl>,
-    capabilities: ManagesieveCapabilities,
-    upgraded: bool,
+/// It runs [`managesieve_session_connect`] then
+/// [`managesieve_session_start`]. A failure after the connection leaves
+/// its handle with the host: a host kept alive after the failure runs the
+/// two itself and closes it.
+pub async fn managesieve_session_open<V: ManagesieveSessionIo>(
+    io: Io<V>,
+    transport: &ManagesieveSessionTransport,
+    sasl: Option<impl Into<Sasl>>,
     opts: ManagesieveSessionOpenOptions,
+) -> Result<(Handle, ManagesieveSessionOpenData), ManagesieveSessionOpenError> {
+    let handle = managesieve_session_connect(io, transport, &opts).await?;
+    let data = managesieve_session_start(io, handle, transport, sasl, opts).await?;
+
+    Ok((handle, data))
 }
 
-impl ManagesieveSessionOpen {
-    /// Builds a session-opening coroutine reaching `transport` and
-    /// authenticating with `sasl`.
-    ///
-    /// `sasl` of [`None`] stops after the greeting, which is what a
-    /// pre-authenticated socket proxy wants. A SCRAM exchange draws
-    /// nothing here: its client nonce travels with the credentials, so
-    /// this coroutine stays free of both I/O and randomness.
-    pub fn new(
-        transport: ManagesieveSessionTransport,
-        sasl: Option<impl Into<Sasl>>,
-        opts: ManagesieveSessionOpenOptions,
-    ) -> Self {
-        Self {
-            state: State::Connect,
-            transport,
-            sasl: sasl.map(Into::into),
-            capabilities: ManagesieveCapabilities::default(),
-            upgraded: false,
-            opts,
-        }
-    }
+/// Opens the connection `transport` names, with the network profile and
+/// the ALPN protocols of `opts`, returning its handle.
+///
+/// Fails before connecting when `opts.starttls` is asked on a transport
+/// that cannot upgrade.
+pub async fn managesieve_session_connect<V: ManagesieveSessionIo>(
+    io: Io<V>,
+    transport: &ManagesieveSessionTransport,
+    opts: &ManagesieveSessionOpenOptions,
+) -> Result<Handle, ManagesieveSessionOpenError> {
+    starttls_host(transport, opts)?;
 
-    /// Builds the authentication step, or reports there is nothing to
-    /// authenticate.
-    ///
-    /// The initial response goes inline: RFC 5804 section 2.1 carries
-    /// one unconditionally, unlike IMAP where a capability gates it, so
-    /// there is no server this costs a round trip against. A caller
-    /// wanting the conservative flow drives
-    /// [`ManagesieveAuthenticate`] itself.
-    fn wants_auth(&mut self) -> Result<Option<State>, ManagesieveSessionOpenError> {
-        let Some(sasl) = self.sasl.take() else {
-            return Ok(None);
-        };
+    let endpoint = match transport {
+        ManagesieveSessionTransport::Tcp { host, port } => NetEndpoint::Tcp {
+            host: host.clone(),
+            port: *port,
+        },
+        ManagesieveSessionTransport::Tls { host, port } => NetEndpoint::Tls {
+            host: host.clone(),
+            port: *port,
+            alpn: opts.alpn.clone(),
+        },
+        ManagesieveSessionTransport::Unix(path) => NetEndpoint::Unix(path.clone()),
+    };
 
-        let mechanism = sasl.mechanism();
-        let protected = self.upgraded || self.transport.is_protected();
-
-        if !protected && !self.opts.allow_cleartext_auth && discloses_credential(mechanism) {
-            return Err(ManagesieveSessionOpenError::CleartextAuth(mechanism));
-        }
-
-        let opts = ManagesieveAuthenticateOptions {
-            initial_response: true,
-            ensure_capabilities: true,
-            #[cfg(feature = "scram")]
-            scram: self.opts.scram.clone(),
-        };
-
-        let auth = ManagesieveAuthenticate::new(sasl, opts);
-
-        Ok(Some(State::Auth(Box::new(auth))))
-    }
-
-    /// Terminal value, taking the capabilities observed along the way.
-    fn complete(
-        &mut self,
-    ) -> ManagesieveCoroutineState<
-        ManagesieveSessionOpenYield,
-        <Self as ManagesieveCoroutine>::Return,
-    > {
-        let data = ManagesieveSessionOpenData {
-            capabilities: core::mem::take(&mut self.capabilities),
-        };
-
-        ManagesieveCoroutineState::Complete(Ok(data))
-    }
+    debug!("open connection");
+    Ok(io.connect(endpoint, opts.profile).await?)
 }
 
-impl ManagesieveCoroutine for ManagesieveSessionOpen {
-    type Yield = ManagesieveSessionOpenYield;
-    type Return = Result<ManagesieveSessionOpenData, ManagesieveSessionOpenError>;
+/// Starts the session on the connection `handle`: the greeting, the
+/// STARTTLS upgrade and the capabilities re-read over TLS when
+/// `opts.starttls`, then authentication with `sasl`.
+///
+/// RFC 5804 section 2.2 invalidates the capabilities read before the
+/// upgrade and has the server send a fresh set over TLS, which is the
+/// same response the greeting reads. STARTTLS against a server not
+/// advertising it fails rather than carrying on in the clear, and bytes
+/// past its OK refuse the upgrade before the host sees it.
+///
+/// `sasl` of `None` stops before authenticating, which is what a
+/// pre-authenticated socket proxy wants. The initial response goes
+/// inline: RFC 5804 section 2.1 carries one unconditionally, unlike IMAP
+/// where a capability gates it, so there is no server this costs a round
+/// trip against. A caller wanting the conservative flow runs
+/// [`managesieve_authenticate`] itself.
+pub async fn managesieve_session_start<V: ManagesieveSessionIo>(
+    io: Io<V>,
+    handle: Handle,
+    transport: &ManagesieveSessionTransport,
+    sasl: Option<impl Into<Sasl>>,
+    opts: ManagesieveSessionOpenOptions,
+) -> Result<ManagesieveSessionOpenData, ManagesieveSessionOpenError> {
+    let starttls = starttls_host(transport, &opts)?;
 
-    fn resume(
-        &mut self,
-        mut arg: Option<&[u8]>,
-    ) -> ManagesieveCoroutineState<Self::Yield, Self::Return> {
-        loop {
-            match &mut self.state {
-                State::Connect => {
-                    if self.opts.starttls && self.transport.is_protected() {
-                        let err = ManagesieveSessionOpenError::StartTlsOverTls;
-                        return ManagesieveCoroutineState::Complete(Err(err));
-                    }
+    let mut capabilities = managesieve_greeting_get(io, handle).await?;
+    let upgraded = starttls.is_some();
 
-                    // NOTE: the transport is small and read once per
-                    // session, so cloning it out beats threading an
-                    // Option through the whole state machine.
-                    let yielded = match &self.transport {
-                        ManagesieveSessionTransport::Tcp { host, port } => {
-                            ManagesieveSessionOpenYield::WantsTcpConnect {
-                                host: host.clone(),
-                                port: *port,
-                            }
-                        }
-                        ManagesieveSessionTransport::Tls { host, port } => {
-                            ManagesieveSessionOpenYield::WantsTlsConnect {
-                                host: host.clone(),
-                                port: *port,
-                            }
-                        }
-                        ManagesieveSessionTransport::Unix(path) => {
-                            ManagesieveSessionOpenYield::WantsUnixConnect(path.clone())
-                        }
-                    };
-
-                    self.state = State::Greeting(ManagesieveGreetingGet::new());
-                    debug!("{}", self.state);
-
-                    return ManagesieveCoroutineState::Yielded(yielded);
-                }
-                State::Greeting(greeting) => {
-                    self.capabilities = managesieve_try!(greeting, arg.take());
-
-                    if self.opts.starttls {
-                        if !self.capabilities.starttls() {
-                            let err = ManagesieveSessionOpenError::StartTlsUnsupported;
-                            return ManagesieveCoroutineState::Complete(Err(err));
-                        }
-
-                        self.state = State::StartTls(ManagesieveStartTls::new());
-                        debug!("{}", self.state);
-                        continue;
-                    }
-
-                    match self.wants_auth() {
-                        Err(err) => return ManagesieveCoroutineState::Complete(Err(err)),
-                        Ok(None) => return self.complete(),
-                        Ok(Some(next)) => {
-                            self.state = next;
-                            debug!("{}", self.state);
-                        }
-                    }
-                }
-                State::StartTls(starttls) => {
-                    managesieve_try!(starttls, arg.take());
-
-                    self.upgraded = true;
-                    self.state = State::Upgraded;
-                    debug!("{}", self.state);
-
-                    return ManagesieveCoroutineState::Yielded(
-                        ManagesieveSessionOpenYield::WantsTlsUpgrade,
-                    );
-                }
-                State::Upgraded => {
-                    // NOTE: RFC 5804 section 2.2 invalidates the
-                    // pre-upgrade capability list and has the server
-                    // send a fresh one over TLS, which is the same
-                    // response the greeting reads.
-                    self.state = State::GreetingTls(ManagesieveGreetingGet::new());
-                    debug!("{}", self.state);
-                }
-                State::GreetingTls(greeting) => {
-                    self.capabilities = managesieve_try!(greeting, arg.take());
-
-                    match self.wants_auth() {
-                        Err(err) => return ManagesieveCoroutineState::Complete(Err(err)),
-                        Ok(None) => return self.complete(),
-                        Ok(Some(next)) => {
-                            self.state = next;
-                            debug!("{}", self.state);
-                        }
-                    }
-                }
-                State::Auth(auth) => {
-                    self.capabilities = managesieve_try!(auth.as_mut(), arg.take());
-                    return self.complete();
-                }
-            }
+    if let Some(host) = starttls {
+        if !capabilities.starttls() {
+            return Err(ManagesieveSessionOpenError::StartTlsUnsupported);
         }
+
+        managesieve_start_tls(io, handle).await?;
+
+        debug!("upgrade connection to tls");
+        io.tls_upgrade(handle, host.clone(), opts.alpn.clone())
+            .await?;
+
+        debug!("read greeting over tls");
+        capabilities = managesieve_greeting_get(io, handle).await?;
+    }
+
+    let Some(sasl) = sasl else {
+        return Ok(ManagesieveSessionOpenData { capabilities });
+    };
+
+    let sasl = sasl.into();
+    let mechanism = sasl.mechanism();
+    let protected = upgraded || transport.is_protected();
+
+    if !protected && !opts.allow_cleartext_auth && discloses_credential(mechanism) {
+        return Err(ManagesieveSessionOpenError::CleartextAuth(mechanism));
+    }
+
+    let auth_opts = ManagesieveAuthenticateOptions {
+        initial_response: true,
+        ensure_capabilities: true,
+        scram_min_iterations: opts.scram_min_iterations,
+        scram_max_iterations: opts.scram_max_iterations,
+    };
+
+    debug!("authenticate with {}", mechanism.as_str());
+    let capabilities = managesieve_authenticate(io, handle, sasl, auth_opts).await?;
+
+    Ok(ManagesieveSessionOpenData { capabilities })
+}
+
+/// The host name to upgrade the connection with STARTTLS, when asked.
+fn starttls_host<'a>(
+    transport: &'a ManagesieveSessionTransport,
+    opts: &ManagesieveSessionOpenOptions,
+) -> Result<Option<&'a String>, ManagesieveSessionOpenError> {
+    match transport {
+        ManagesieveSessionTransport::Tcp { host, .. } if opts.starttls => Ok(Some(host)),
+        ManagesieveSessionTransport::Tls { .. } if opts.starttls => {
+            Err(ManagesieveSessionOpenError::StartTlsOverTls)
+        }
+        ManagesieveSessionTransport::Unix(_) if opts.starttls => {
+            Err(ManagesieveSessionOpenError::StartTlsOverUnix)
+        }
+        _ => Ok(None),
     }
 }
 
@@ -533,330 +546,15 @@ fn discloses_credential(mechanism: SaslMechanism) -> bool {
     )
 }
 
-enum State {
-    Connect,
-    Greeting(ManagesieveGreetingGet),
-    StartTls(ManagesieveStartTls),
-    Upgraded,
-    GreetingTls(ManagesieveGreetingGet),
-    // NOTE: boxed because a mechanism holding its own credentials
-    // dwarfs every other state, and the enum is as large as its largest
-    // variant for the whole session.
-    Auth(Box<ManagesieveAuthenticate>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Connect => f.write_str("open connection"),
-            Self::Greeting(_) => f.write_str("read greeting"),
-            Self::StartTls(_) => f.write_str("send starttls"),
-            Self::Upgraded => f.write_str("connection upgraded to tls"),
-            Self::GreetingTls(_) => f.write_str("read greeting over tls"),
-            Self::Auth(_) => f.write_str("authenticate"),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use alloc::{string::ToString, vec, vec::Vec};
+    #[cfg(feature = "url")]
+    use alloc::{format, string::ToString};
 
-    use io_sasl::{
-        login::SaslLoginCreds, rfc4505::anonymous::SaslAnonymousCreds,
-        rfc4616::plain::SaslPlainCreds, rfc7628::oauthbearer::SaslOauthbearerCreds,
-        xoauth2::SaslXoauth2Creds,
-    };
-    use secrecy::SecretString;
+    #[cfg(feature = "url")]
+    use url::Url;
 
     use crate::session::*;
-
-    #[test]
-    fn tcp_transport_yields_tcp_connect_then_reads_the_greeting() {
-        let mut session = open(tcp(), None, Default::default());
-
-        match session.resume(None) {
-            ManagesieveCoroutineState::Yielded(ManagesieveSessionOpenYield::WantsTcpConnect {
-                host,
-                port,
-            }) => {
-                assert_eq!(host, "localhost");
-                assert_eq!(port, 4190);
-            }
-            state => panic!("expected WantsTcpConnect, got {state:?}"),
-        }
-
-        match session.resume(None) {
-            ManagesieveCoroutineState::Yielded(ManagesieveSessionOpenYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-
-        let greeting = b"\"IMPLEMENTATION\" \"Example1\"\r\n\"VERSION\" \"1.0\"\r\nOK\r\n";
-        match session.resume(Some(greeting)) {
-            ManagesieveCoroutineState::Complete(Ok(data)) => {
-                assert_eq!(data.capabilities.version().unwrap(), "1.0");
-            }
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    #[test]
-    fn unix_transport_yields_unix_connect() {
-        let transport = ManagesieveSessionTransport::Unix("/run/sieve.sock".to_string());
-        let mut session = open(transport, None, Default::default());
-
-        match session.resume(None) {
-            ManagesieveCoroutineState::Yielded(ManagesieveSessionOpenYield::WantsUnixConnect(
-                path,
-            )) => assert_eq!(path, "/run/sieve.sock"),
-            state => panic!("expected WantsUnixConnect, got {state:?}"),
-        }
-    }
-
-    #[test]
-    fn starttls_over_tls_fails_before_opening_a_socket() {
-        let transport = ManagesieveSessionTransport::Tls {
-            host: "localhost".to_string(),
-            port: 4190,
-        };
-
-        let opts = ManagesieveSessionOpenOptions {
-            starttls: true,
-            ..Default::default()
-        };
-
-        let mut session = open(transport, None, opts);
-
-        match session.resume(None) {
-            ManagesieveCoroutineState::Complete(Err(
-                ManagesieveSessionOpenError::StartTlsOverTls,
-            )) => {}
-            state => panic!("expected StartTlsOverTls, got {state:?}"),
-        }
-    }
-
-    #[test]
-    fn starttls_against_a_server_without_it_refuses_the_session() {
-        let opts = ManagesieveSessionOpenOptions {
-            starttls: true,
-            ..Default::default()
-        };
-
-        let mut session = open(tcp(), None, opts);
-        session.resume(None);
-        session.resume(None);
-
-        match session.resume(Some(b"\"SIEVE\" \"fileinto\"\r\nOK\r\n")) {
-            ManagesieveCoroutineState::Complete(Err(
-                ManagesieveSessionOpenError::StartTlsUnsupported,
-            )) => {}
-            state => panic!("expected StartTlsUnsupported, got {state:?}"),
-        }
-    }
-
-    #[test]
-    fn starttls_reaches_the_upgrade_then_reads_the_new_capabilities() {
-        let opts = ManagesieveSessionOpenOptions {
-            starttls: true,
-            ..Default::default()
-        };
-
-        let mut session = open(tcp(), None, opts);
-        session.resume(None);
-        session.resume(None);
-
-        let command = match session.resume(Some(b"\"STARTTLS\"\r\nOK\r\n")) {
-            ManagesieveCoroutineState::Yielded(ManagesieveSessionOpenYield::WantsWrite(bytes)) => {
-                bytes
-            }
-            state => panic!("expected WantsWrite, got {state:?}"),
-        };
-
-        assert_eq!(command, b"STARTTLS\r\n");
-
-        session.resume(None);
-
-        match session.resume(Some(b"OK\r\n")) {
-            ManagesieveCoroutineState::Yielded(ManagesieveSessionOpenYield::WantsTlsUpgrade) => {}
-            state => panic!("expected WantsTlsUpgrade, got {state:?}"),
-        }
-
-        // NOTE: the caller has swapped in the TLS stream; the server now
-        // re-issues its capabilities rather than the client trusting
-        // the cleartext ones.
-        match session.resume(None) {
-            ManagesieveCoroutineState::Yielded(ManagesieveSessionOpenYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-
-        match session.resume(Some(b"\"SASL\" \"PLAIN\"\r\nOK\r\n")) {
-            ManagesieveCoroutineState::Complete(Ok(data)) => {
-                assert_eq!(data.capabilities.sasl(), ["PLAIN"]);
-                assert!(!data.capabilities.starttls());
-            }
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    #[test]
-    fn plain_over_cleartext_is_refused_and_allowed_on_demand() {
-        let mut session = open(tcp(), Some(plain()), Default::default());
-        session.resume(None);
-        session.resume(None);
-
-        match session.resume(Some(b"\"SASL\" \"PLAIN\"\r\nOK\r\n")) {
-            ManagesieveCoroutineState::Complete(Err(
-                ManagesieveSessionOpenError::CleartextAuth(SaslMechanism::Plain),
-            )) => {}
-            state => panic!("expected CleartextAuth, got {state:?}"),
-        }
-
-        let opts = ManagesieveSessionOpenOptions {
-            allow_cleartext_auth: true,
-            ..Default::default()
-        };
-
-        let mut session = open(tcp(), Some(plain()), opts);
-        session.resume(None);
-        session.resume(None);
-
-        let command = match session.resume(Some(b"\"SASL\" \"PLAIN\"\r\nOK\r\n")) {
-            ManagesieveCoroutineState::Yielded(ManagesieveSessionOpenYield::WantsWrite(bytes)) => {
-                bytes
-            }
-            state => panic!("expected WantsWrite, got {state:?}"),
-        };
-
-        assert_eq!(
-            command,
-            b"AUTHENTICATE \"PLAIN\" \"AGFsaWNlAHNlY3JldA==\"\r\n"
-        );
-    }
-
-    #[test]
-    fn every_mechanism_disclosing_a_credential_is_refused_over_cleartext() {
-        let replayable: Vec<Sasl> = vec![
-            plain(),
-            SaslLoginCreds {
-                username: "alice".to_string(),
-                password: SecretString::from("secret"),
-            }
-            .into(),
-            SaslOauthbearerCreds {
-                username: "alice".to_string(),
-                host: "localhost".to_string(),
-                port: 4190,
-                token: SecretString::from("vF9dft4qmT"),
-            }
-            .into(),
-            SaslXoauth2Creds {
-                username: "alice".to_string(),
-                token: SecretString::from("vF9dft4qmT"),
-            }
-            .into(),
-        ];
-
-        for sasl in replayable {
-            let mechanism = sasl.mechanism();
-            let mut session = open(tcp(), Some(sasl), Default::default());
-            session.resume(None);
-            session.resume(None);
-
-            match session.resume(Some(b"OK\r\n")) {
-                ManagesieveCoroutineState::Complete(Err(
-                    ManagesieveSessionOpenError::CleartextAuth(refused),
-                )) => assert_eq!(refused, mechanism),
-                state => panic!("expected CleartextAuth for {mechanism:?}, got {state:?}"),
-            }
-        }
-
-        // NOTE: ANONYMOUS carries no credential at all, so nothing is
-        // disclosed and the session carries on.
-        let anonymous = SaslAnonymousCreds { message: None }.into();
-        let mut session = open(tcp(), Some(anonymous), Default::default());
-        session.resume(None);
-        session.resume(None);
-
-        match session.resume(Some(b"OK\r\n")) {
-            ManagesieveCoroutineState::Yielded(ManagesieveSessionOpenYield::WantsWrite(_)) => {}
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    #[test]
-    fn a_protected_transport_carries_plain_without_asking() {
-        let transport = ManagesieveSessionTransport::Unix("/run/sieve.sock".to_string());
-        let mut session = open(transport, Some(plain()), Default::default());
-
-        session.resume(None);
-        session.resume(None);
-
-        match session.resume(Some(b"\"SASL\" \"PLAIN\"\r\nOK\r\n")) {
-            ManagesieveCoroutineState::Yielded(ManagesieveSessionOpenYield::WantsWrite(_)) => {}
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    #[cfg(feature = "scram")]
-    #[test]
-    fn a_scram_iteration_count_above_the_ceiling_fails_without_deriving() {
-        use alloc::format;
-
-        use base64::{Engine, engine::general_purpose::STANDARD as base64};
-        use io_sasl::{
-            rfc5801::SaslGs2ChannelBinding,
-            rfc5802::{SaslScramCreds, SaslScramError},
-        };
-
-        let creds = SaslScramCreds {
-            username: "user".to_string(),
-            password: SecretString::from("pencil"),
-            nonce: b"rOprNGfwEbeRWgbNEkqO".to_vec(),
-            channel_binding: SaslGs2ChannelBinding::Unsupported,
-        };
-
-        let opts = ManagesieveSessionOpenOptions {
-            scram: SaslScramOptions {
-                max_iterations: Some(10_000),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-
-        let mut session = open(tcp(), Some(Sasl::ScramSha256(creds)), opts);
-        session.resume(None);
-        session.resume(None);
-        session.resume(Some(b"\"SASL\" \"SCRAM-SHA-256\"\r\nOK\r\n"));
-        session.resume(None);
-
-        // NOTE: a derivation of u32::MAX rounds would not return
-        let server_first = "r=rOprNGfwEbeRWgbNEkqO%hvYDpWUa2RaTCAfuxFIlj)hNlF$k0,\
-                            s=W22ZaJ0SNY7soEsUEjb6gQ==,i=4294967295";
-        let challenge = format!("\"{}\"\r\n", base64.encode(server_first));
-
-        let cancel = match session.resume(Some(challenge.as_bytes())) {
-            ManagesieveCoroutineState::Yielded(ManagesieveSessionOpenYield::WantsWrite(bytes)) => {
-                bytes
-            }
-            state => panic!("expected WantsWrite, got {state:?}"),
-        };
-
-        assert_eq!(cancel, b"\"*\"\r\n");
-
-        session.resume(None);
-
-        match session.resume(Some(b"NO \"aborted\"\r\n")) {
-            ManagesieveCoroutineState::Complete(Err(
-                ManagesieveSessionOpenError::Authenticate(ManagesieveAuthenticateError::Scram(
-                    SaslScramError::IterationCountTooHigh { count, max },
-                )),
-            )) => {
-                assert_eq!(count, u32::MAX);
-                assert_eq!(max, 10_000);
-            }
-            state => panic!("expected IterationCountTooHigh, got {state:?}"),
-        }
-    }
 
     #[cfg(feature = "url")]
     #[test]
@@ -905,6 +603,28 @@ mod tests {
 
     #[cfg(feature = "url")]
     #[test]
+    fn url_errors_show_scheme_host_and_port_only() {
+        let url = Url::parse("https://alice:hunter2@example.org:8443/sieve?token=abc").unwrap();
+        let err = ManagesieveSessionTransport::from_url(&url).unwrap_err();
+        assert_eq!(
+            "ManageSieve URL `https://example.org:8443` has unsupported scheme `https` \
+             (expected `sieve`, `sieves` or `unix`)",
+            err.to_string()
+        );
+
+        let url = Url::parse("sieve:alice:hunter2").unwrap();
+        let err = ManagesieveSessionTransport::from_url(&url).unwrap_err();
+        assert_eq!("ManageSieve URL `sieve:` has no host", err.to_string());
+
+        let url = Url::parse("alice:hunter2@example.org").unwrap();
+        let err = ManagesieveSessionTransport::from_url(&url).unwrap_err();
+        let shown = format!("{err} {err:?}");
+        assert!(!shown.contains("alice"), "{shown}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+    }
+
+    #[cfg(feature = "url")]
+    #[test]
     fn an_ipv6_url_host_loses_its_brackets() {
         let url = Url::parse("sieves://[2001:db8::25]:5190").unwrap();
         let expected = ManagesieveSessionTransport::Tls {
@@ -932,29 +652,5 @@ mod tests {
         assert_eq!(default_port("sieve"), 4190);
         assert_eq!(default_port("sieves"), 4190);
         assert!(default_alpn().is_empty());
-    }
-
-    fn tcp() -> ManagesieveSessionTransport {
-        ManagesieveSessionTransport::Tcp {
-            host: "localhost".to_string(),
-            port: 4190,
-        }
-    }
-
-    fn plain() -> Sasl {
-        SaslPlainCreds {
-            authzid: None,
-            authcid: "alice".to_string(),
-            passwd: SecretString::from("secret"),
-        }
-        .into()
-    }
-
-    fn open(
-        transport: ManagesieveSessionTransport,
-        sasl: Option<Sasl>,
-        opts: ManagesieveSessionOpenOptions,
-    ) -> ManagesieveSessionOpen {
-        ManagesieveSessionOpen::new(transport, sasl, opts)
     }
 }

@@ -1,3 +1,5 @@
+//! # GETSCRIPT
+//!
 //! The GETSCRIPT command, downloading one stored script ([RFC 5804
 //! section 2.9]).
 //!
@@ -11,55 +13,107 @@
 //!
 //! # Example
 //!
+//! The stream must be ready: connected, TLS negotiated, the greeting read
+//! and the session authenticated.
+//!
 //! ```rust,no_run
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{
+//!     buffer::{Handle, ReadBuffer},
+//!     io::Io,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_managesieve::{
-//!     coroutine::{ManagesieveCoroutine, ManagesieveCoroutineState, ManagesieveYield},
-//!     rfc5804::getscript::ManagesieveScriptGet,
+//!     coroutine::{Managesieve, ManagesieveOutput, ManagesieveYield},
+//!     rfc5804::getscript::managesieve_script_get,
+//!     send::MAX_RESPONSE,
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetReadParams, NetWriteParams, NetYield};
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, authenticated)
 //! let mut stream = TcpStream::connect("localhost:4190").unwrap();
 //!
-//! let mut buf = [0u8; 4096];
-//!
-//! let mut coroutine = ManagesieveScriptGet::new("vacation");
-//! let mut arg = None;
+//! let io = Io::<Managesieve>::new();
+//! let coroutine = pin!(managesieve_script_get(io, Handle(0), "vacation"));
+//! let buffer = ReadBuffer::new(4096, 2 * MAX_RESPONSE);
+//! let mut pump = Pump::<Managesieve, _, _>::new(coroutine, buffer);
 //!
 //! let script = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ManagesieveCoroutineState::Complete(Ok(script)) => break script,
-//!         ManagesieveCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//!     match pump.resume() {
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ManagesieveYield::Net(NetYield::Write(NetWriteParams { bytes, .. })) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 let written = NetOutput::Write(Ok(()));
+//!                 answer.reply(ManagesieveOutput::Net(written));
+//!             }
+//!             ManagesieveYield::Net(NetYield::Read(NetReadParams { handle, .. })) => {
+//!                 let spare = answer.spare(handle).unwrap();
+//!                 let n = stream.read(spare).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("a command only reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output.unwrap(),
 //!     }
 //! };
 //!
 //! println!("{}", String::from_utf8_lossy(&script));
 //! ```
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{
     string::{String, ToString},
     vec::Vec,
 };
 
+use io_free::{buffer::Handle, io::Io};
 use log::debug;
-use thiserror::Error;
 
-use crate::{
-    coroutine::*, managesieve_try, rfc5804::response::ManagesieveCompletion, send::*, utils::string,
-};
+use crate::{coroutine::ManagesieveIo, send::*, utils::string};
+
+/// Failure causes during the ManageSieve GETSCRIPT exchange.
+#[derive(Clone, Debug)]
+pub enum ManagesieveScriptGetError {
+    /// The command failed, NONEXISTENT being the code to expect of a
+    /// refusal for a name that is not there.
+    Command(ManagesieveCommandError),
+    /// The server answered OK without sending the script.
+    MissingScript,
+}
+
+impl fmt::Display for ManagesieveScriptGetError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Command(err) => fmt::Display::fmt(err, f),
+            Self::MissingScript => {
+                f.write_str("ManageSieve GETSCRIPT failed: server returned no script")
+            }
+        }
+    }
+}
+
+impl Error for ManagesieveScriptGetError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Command(err) => err.source(),
+            Self::MissingScript => None,
+        }
+    }
+}
+
+impl From<ManagesieveCommandError> for ManagesieveScriptGetError {
+    fn from(err: ManagesieveCommandError) -> Self {
+        Self::Command(err)
+    }
+}
 
 /// The GETSCRIPT command ([RFC 5804 section 2.9]).
 ///
@@ -80,186 +134,26 @@ impl From<ManagesieveScriptGetCommand> for Vec<u8> {
     }
 }
 
-/// Failure causes during the ManageSieve GETSCRIPT exchange.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
-pub enum ManagesieveScriptGetError {
-    /// The server refused the command, NONEXISTENT being the code to
-    /// expect for a name that is not there.
-    #[error("ManageSieve GETSCRIPT failed: {0}")]
-    Rejected(ManagesieveCompletion),
-    /// The server answered OK without sending the script.
-    #[error("ManageSieve GETSCRIPT failed: server returned no script")]
-    MissingScript,
-    /// The underlying command exchange failed.
-    #[error("ManageSieve GETSCRIPT failed: {0}")]
-    Send(#[from] ManagesieveCommandSendError),
-}
+/// Sends `GETSCRIPT`, downloading the script called `name`, and returns
+/// its bytes.
+pub async fn managesieve_script_get<V: ManagesieveIo>(
+    io: Io<V>,
+    handle: Handle,
+    name: &str,
+) -> Result<Vec<u8>, ManagesieveScriptGetError> {
+    let cmd = ManagesieveScriptGetCommand {
+        name: name.to_string(),
+    };
 
-/// I/O-free ManageSieve GETSCRIPT coroutine.
-pub struct ManagesieveScriptGet {
-    state: State,
-}
+    debug!("send getscript");
+    let response = managesieve_send_ok(io, handle, "GETSCRIPT", cmd).await?;
 
-impl ManagesieveScriptGet {
-    /// Builds a GETSCRIPT coroutine downloading the script called
-    /// `name`.
-    pub fn new(name: impl AsRef<str>) -> Self {
-        let cmd = ManagesieveScriptGetCommand {
-            name: name.as_ref().to_string(),
-        };
+    let script = response.data.first().and_then(|line| line.string(0));
 
-        Self {
-            state: State::Send(ManagesieveCommandSend::new(cmd)),
-        }
-    }
-}
+    let Some(script) = script else {
+        return Err(ManagesieveScriptGetError::MissingScript);
+    };
 
-impl ManagesieveCoroutine for ManagesieveScriptGet {
-    type Yield = ManagesieveYield;
-    type Return = Result<Vec<u8>, ManagesieveScriptGetError>;
-
-    fn resume(
-        &mut self,
-        arg: Option<&[u8]>,
-    ) -> ManagesieveCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = managesieve_try!(send, arg);
-
-                let response = match out.response.into_result() {
-                    Ok(response) => response,
-                    Err(completion) => {
-                        let err = ManagesieveScriptGetError::Rejected(completion);
-                        return ManagesieveCoroutineState::Complete(Err(err));
-                    }
-                };
-
-                let script = response.data.first().and_then(|line| line.string(0));
-
-                let Some(script) = script else {
-                    let err = ManagesieveScriptGetError::MissingScript;
-                    return ManagesieveCoroutineState::Complete(Err(err));
-                };
-
-                debug!("downloaded {} bytes of script", script.len());
-
-                ManagesieveCoroutineState::Complete(Ok(script.to_vec()))
-            }
-        }
-    }
-}
-
-enum State {
-    Send(ManagesieveCommandSend<ManagesieveScriptGetCommand>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send getscript"),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use alloc::vec::Vec;
-
-    use crate::rfc5804::{getscript::*, response::ManagesieveResponseCode};
-
-    #[test]
-    fn success_returns_the_script_bytes() {
-        let mut get = ManagesieveScriptGet::new("myscript");
-
-        let bytes = expect_wants_write(&mut get, None);
-        assert_eq!(bytes, b"GETSCRIPT \"myscript\"\r\n");
-
-        expect_wants_read(&mut get);
-
-        let reply =
-            b"{54}\r\n#this is my wonderful script\r\nreject \"I reject all\";\r\n\r\nOK\r\n";
-        let script = expect_complete_ok(&mut get, reply);
-
-        assert_eq!(
-            script,
-            b"#this is my wonderful script\r\nreject \"I reject all\";\r\n"
-        );
-    }
-
-    #[test]
-    fn quotes_a_name_that_needs_a_literal() {
-        let mut get = ManagesieveScriptGet::new("two\nlines");
-
-        let bytes = expect_wants_write(&mut get, None);
-        assert_eq!(bytes, b"GETSCRIPT {9+}\r\ntwo\nlines\r\n");
-    }
-
-    #[test]
-    fn missing_script_returns_missing_script_error() {
-        let mut get = ManagesieveScriptGet::new("myscript");
-        expect_wants_write(&mut get, None);
-        expect_wants_read(&mut get);
-
-        let err = expect_complete_err(&mut get, b"OK\r\n");
-        assert_eq!(err, ManagesieveScriptGetError::MissingScript);
-    }
-
-    #[test]
-    fn rejected_returns_rejected_error() {
-        let mut get = ManagesieveScriptGet::new("baz");
-        expect_wants_write(&mut get, None);
-        expect_wants_read(&mut get);
-
-        let reply = b"NO (NONEXISTENT) \"There is no script by that name\"\r\n";
-        let err = expect_complete_err(&mut get, reply);
-        let ManagesieveScriptGetError::Rejected(completion) = err else {
-            panic!("expected Rejected, got {err:?}");
-        };
-
-        assert_eq!(completion.code, Some(ManagesieveResponseCode::Nonexistent));
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let mut get = ManagesieveScriptGet::new("myscript");
-        expect_wants_write(&mut get, None);
-        expect_wants_read(&mut get);
-
-        let err = expect_complete_err(&mut get, b"");
-        assert!(matches!(
-            err,
-            ManagesieveScriptGetError::Send(ManagesieveCommandSendError::Eof)
-        ));
-    }
-
-    fn expect_wants_write(cor: &mut ManagesieveScriptGet, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ManagesieveScriptGet) {
-        match cor.resume(None) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(cor: &mut ManagesieveScriptGet, reply: &[u8]) -> Vec<u8> {
-        match cor.resume(Some(reply)) {
-            ManagesieveCoroutineState::Complete(Ok(script)) => script,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ManagesieveScriptGet,
-        reply: &[u8],
-    ) -> ManagesieveScriptGetError {
-        match cor.resume(Some(reply)) {
-            ManagesieveCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
-    }
+    debug!("downloaded {} bytes of script", script.len());
+    Ok(script.to_vec())
 }

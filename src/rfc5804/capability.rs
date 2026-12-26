@@ -1,3 +1,5 @@
+//! # Capabilities
+//!
 //! Server capabilities: the set a server advertises, and the
 //! CAPABILITY command asking for it again.
 //!
@@ -5,7 +7,7 @@
 //! on connection, after a successful STARTTLS, and after an
 //! authentication exchange that negotiated a security layer. They stay
 //! static between those points, so a caller keeps the last set it saw
-//! and only issues [`ManagesieveCapabilityGet`] when it wants a fresh
+//! and only issues [`managesieve_capability_get`] when it wants a fresh
 //! one, typically after authenticating, since OWNER and LANGUAGE are
 //! per-user and MAXREDIRECTS may be too.
 //!
@@ -18,36 +20,54 @@
 //!
 //! # Example
 //!
+//! The stream must be ready: connected, TLS negotiated and the greeting
+//! read.
+//!
 //! ```rust,no_run
 //! use std::{
 //!     io::{Read, Write},
 //!     net::TcpStream,
+//!     pin::pin,
 //! };
 //!
+//! use io_free::{
+//!     buffer::{Handle, ReadBuffer},
+//!     io::Io,
+//!     pump::{Pump, PumpState},
+//! };
 //! use io_managesieve::{
-//!     coroutine::{ManagesieveCoroutine, ManagesieveCoroutineState, ManagesieveYield},
-//!     rfc5804::capability::ManagesieveCapabilityGet,
+//!     coroutine::{Managesieve, ManagesieveOutput, ManagesieveYield},
+//!     rfc5804::capability::managesieve_capability_get,
+//!     send::MAX_RESPONSE,
 //! };
+//! use io_net::{NetAnswer, NetOutput, NetReadParams, NetWriteParams, NetYield};
 //!
-//! // Ready stream needed (TCP-connected, TLS-negotiated, greeting read)
 //! let mut stream = TcpStream::connect("localhost:4190").unwrap();
 //!
-//! let mut buf = [0u8; 4096];
-//!
-//! let mut coroutine = ManagesieveCapabilityGet::new();
-//! let mut arg = None;
+//! let io = Io::<Managesieve>::new();
+//! let coroutine = pin!(managesieve_capability_get(io, Handle(0)));
+//! let buffer = ReadBuffer::new(4096, 2 * MAX_RESPONSE);
+//! let mut pump = Pump::<Managesieve, _, _>::new(coroutine, buffer);
 //!
 //! let capabilities = loop {
-//!     match coroutine.resume(arg.take()) {
-//!         ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => {
-//!             stream.write_all(&bytes).unwrap();
-//!         }
-//!         ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {
-//!             let n = stream.read(&mut buf).unwrap();
-//!             arg = Some(&buf[..n]);
-//!         }
-//!         ManagesieveCoroutineState::Complete(Ok(capabilities)) => break capabilities,
-//!         ManagesieveCoroutineState::Complete(Err(err)) => panic!("{err}"),
+//!     match pump.resume() {
+//!         PumpState::Yielded {
+//!             request,
+//!             mut answer,
+//!         } => match request {
+//!             ManagesieveYield::Net(NetYield::Write(NetWriteParams { bytes, .. })) => {
+//!                 stream.write_all(&bytes).unwrap();
+//!                 let written = NetOutput::Write(Ok(()));
+//!                 answer.reply(ManagesieveOutput::Net(written));
+//!             }
+//!             ManagesieveYield::Net(NetYield::Read(NetReadParams { handle, .. })) => {
+//!                 let spare = answer.spare(handle).unwrap();
+//!                 let n = stream.read(spare).unwrap();
+//!                 answer.filled(handle, n);
+//!             }
+//!             _ => unreachable!("a command only reads and writes"),
+//!         },
+//!         PumpState::Complete(output) => break output.unwrap(),
 //!     }
 //! };
 //!
@@ -58,15 +78,10 @@ use core::fmt;
 
 use alloc::{string::String, vec::Vec};
 
+use io_free::{buffer::Handle, io::Io};
 use log::debug;
-use thiserror::Error;
 
-use crate::{
-    coroutine::*,
-    managesieve_try,
-    rfc5804::response::{ManagesieveCompletion, ManagesieveDataLine},
-    send::*,
-};
+use crate::{coroutine::ManagesieveIo, rfc5804::response::ManagesieveDataLine, send::*};
 
 /// One capability line, a name and the value it may carry.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -251,89 +266,32 @@ impl From<ManagesieveCapabilityGetCommand> for Vec<u8> {
     }
 }
 
-/// Failure causes during the ManageSieve CAPABILITY exchange.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
-pub enum ManagesieveCapabilityGetError {
-    /// The server refused the command.
-    #[error("ManageSieve CAPABILITY failed: {0}")]
-    Rejected(ManagesieveCompletion),
-    /// The underlying command exchange failed.
-    #[error("ManageSieve CAPABILITY failed: {0}")]
-    Send(#[from] ManagesieveCommandSendError),
-}
+/// Sends `CAPABILITY` and returns the capabilities the server lists.
+pub async fn managesieve_capability_get<V: ManagesieveIo>(
+    io: Io<V>,
+    handle: Handle,
+) -> Result<ManagesieveCapabilities, ManagesieveCommandError> {
+    let cmd = ManagesieveCapabilityGetCommand;
 
-/// I/O-free ManageSieve CAPABILITY coroutine.
-pub struct ManagesieveCapabilityGet {
-    state: State,
-}
+    debug!("send capability");
+    let response = managesieve_send_ok(io, handle, "CAPABILITY", cmd).await?;
 
-impl ManagesieveCapabilityGet {
-    /// Creates the coroutine.
-    pub fn new() -> Self {
-        let send = ManagesieveCommandSend::new(ManagesieveCapabilityGetCommand);
-        Self {
-            state: State::Send(send),
-        }
-    }
-}
+    let capabilities = ManagesieveCapabilities::parse(&response.data);
+    debug!("capabilities read");
 
-impl Default for ManagesieveCapabilityGet {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl ManagesieveCoroutine for ManagesieveCapabilityGet {
-    type Yield = ManagesieveYield;
-    type Return = Result<ManagesieveCapabilities, ManagesieveCapabilityGetError>;
-
-    fn resume(
-        &mut self,
-        arg: Option<&[u8]>,
-    ) -> ManagesieveCoroutineState<Self::Yield, Self::Return> {
-        match &mut self.state {
-            State::Send(send) => {
-                let out = managesieve_try!(send, arg);
-
-                let response = match out.response.into_result() {
-                    Ok(response) => response,
-                    Err(completion) => {
-                        let err = ManagesieveCapabilityGetError::Rejected(completion);
-                        return ManagesieveCoroutineState::Complete(Err(err));
-                    }
-                };
-
-                let capabilities = ManagesieveCapabilities::parse(&response.data);
-                debug!("capabilities read");
-
-                ManagesieveCoroutineState::Complete(Ok(capabilities))
-            }
-        }
-    }
-}
-
-enum State {
-    Send(ManagesieveCommandSend<ManagesieveCapabilityGetCommand>),
-}
-
-impl fmt::Display for State {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Send(_) => f.write_str("send capability"),
-        }
-    }
+    Ok(capabilities)
 }
 
 #[cfg(test)]
 mod tests {
-    use alloc::{string::ToString, vec, vec::Vec};
+    use alloc::{
+        string::{String, ToString},
+        vec,
+    };
 
-    use crate::{
-        rfc5804::{
-            capability::*,
-            response::{ManagesieveDataLine, ManagesieveResponse, ManagesieveToken},
-        },
-        send::ManagesieveCommandSendError,
+    use crate::rfc5804::{
+        capability::*,
+        response::{ManagesieveDataLine, ManagesieveResponse, ManagesieveToken},
     };
 
     #[test]
@@ -412,79 +370,5 @@ mod tests {
         let capabilities = ManagesieveCapabilities::parse(&response.data);
 
         assert!(capabilities.max_redirects().is_none());
-    }
-
-    #[test]
-    fn success_returns_the_capabilities() {
-        let mut capability = ManagesieveCapabilityGet::new();
-
-        let bytes = expect_wants_write(&mut capability, None);
-        assert_eq!(bytes, b"CAPABILITY\r\n");
-
-        expect_wants_read(&mut capability);
-
-        let reply = b"\"SIEVE\" \"fileinto\"\r\nOK\r\n";
-        let capabilities = expect_complete_ok(&mut capability, reply);
-        assert_eq!(capabilities.sieve(), vec!["fileinto"]);
-    }
-
-    #[test]
-    fn rejection_returns_rejected_error() {
-        let mut capability = ManagesieveCapabilityGet::new();
-        expect_wants_write(&mut capability, None);
-        expect_wants_read(&mut capability);
-
-        let err = expect_complete_err(&mut capability, b"NO \"not now\"\r\n");
-        let ManagesieveCapabilityGetError::Rejected(completion) = err else {
-            panic!("expected Rejected, got {err:?}");
-        };
-        assert_eq!(completion.to_string(), "NO not now");
-    }
-
-    #[test]
-    fn eof_returns_eof_error() {
-        let mut capability = ManagesieveCapabilityGet::new();
-        expect_wants_write(&mut capability, None);
-        expect_wants_read(&mut capability);
-
-        let err = expect_complete_err(&mut capability, b"");
-        assert!(matches!(
-            err,
-            ManagesieveCapabilityGetError::Send(ManagesieveCommandSendError::Eof)
-        ));
-    }
-
-    fn expect_wants_write(cor: &mut ManagesieveCapabilityGet, arg: Option<&[u8]>) -> Vec<u8> {
-        match cor.resume(arg) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsWrite(bytes)) => bytes,
-            state => panic!("expected WantsWrite, got {state:?}"),
-        }
-    }
-
-    fn expect_wants_read(cor: &mut ManagesieveCapabilityGet) {
-        match cor.resume(None) {
-            ManagesieveCoroutineState::Yielded(ManagesieveYield::WantsRead) => {}
-            state => panic!("expected WantsRead, got {state:?}"),
-        }
-    }
-
-    fn expect_complete_ok(
-        cor: &mut ManagesieveCapabilityGet,
-        reply: &[u8],
-    ) -> ManagesieveCapabilities {
-        match cor.resume(Some(reply)) {
-            ManagesieveCoroutineState::Complete(Ok(capabilities)) => capabilities,
-            state => panic!("expected Complete(Ok), got {state:?}"),
-        }
-    }
-
-    fn expect_complete_err(
-        cor: &mut ManagesieveCapabilityGet,
-        reply: &[u8],
-    ) -> ManagesieveCapabilityGetError {
-        match cor.resume(Some(reply)) {
-            ManagesieveCoroutineState::Complete(Err(err)) => err,
-            state => panic!("expected Complete(Err), got {state:?}"),
-        }
     }
 }

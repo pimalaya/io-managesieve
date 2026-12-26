@@ -1,62 +1,52 @@
-//! Generator-shape coroutine contract. Mirrors `core::ops::Coroutine`:
-//! `Yield` for intermediate progress, `Return` for terminal output,
-//! [`ManagesieveCoroutineState`] for both.
+//! # ManageSieve coroutines
+//!
+//! The ManageSieve side of the coroutine core: the vocabulary the
+//! coroutines run over, and the capabilities they ask of any other.
+//!
+//! The core itself (vocabularies, driver, pump, buffers, layers) lives in
+//! [io-free](io_free), the requests in [io-net](io_net) and
+//! [io-random](io_random). Every coroutine of this crate is an `async fn`
+//! bounded by [`ManagesieveIo`], [`ManagesieveAuthenticateIo`] or
+//! [`ManagesieveSessionIo`], so it runs over any vocabulary holding the
+//! requests it asks: an application's catalogue declared with `app!`, as
+//! the extension traits of [`client`](crate::client) run them, or
+//! [`Managesieve`] for a host pumping the coroutines by hand.
+//!
+//! ManageSieve has no command tags, so the coroutines ask bytes, a
+//! connection and its TLS upgrade for the session, and random bytes for
+//! a SCRAM client nonce left empty. [`Managesieve`] embeds io-net's whole
+//! network group and io-random's [`RandomBytes`].
 
-use alloc::vec::Vec;
+use io_free::{vocab, vocab::Yields};
+use io_net::{NetRead, NetWrite, connect::NetConnect, net_group, tls::NetTlsUpgrade};
+use io_random::{RandomBytes, RandomIo};
 
-/// State yielded by a [`ManagesieveCoroutine::resume`] step.
-#[derive(Debug)]
-pub enum ManagesieveCoroutineState<Y, R> {
-    /// Intermediate yield; the caller reacts and resumes.
-    Yielded(Y),
-    /// Terminal yield; by convention `R = Result<Output, Error>`.
-    Complete(R),
+/// What every ManageSieve command asks: bytes.
+pub trait ManagesieveIo: Yields<NetRead> + Yields<NetWrite> {}
+
+impl<V: Yields<NetRead> + Yields<NetWrite>> ManagesieveIo for V {}
+
+/// What authenticating asks: a command's, plus random bytes for a SCRAM
+/// client nonce left empty, whatever the features.
+pub trait ManagesieveAuthenticateIo: ManagesieveIo + RandomIo {}
+
+impl<V: ManagesieveIo + RandomIo> ManagesieveAuthenticateIo for V {}
+
+/// What opening a ManageSieve session asks: authenticating's, plus the
+/// connection and its TLS upgrade.
+pub trait ManagesieveSessionIo:
+    ManagesieveAuthenticateIo + Yields<NetConnect> + Yields<NetTlsUpgrade>
+{
 }
 
-/// Standard-shape ManageSieve coroutine.
-pub trait ManagesieveCoroutine {
-    /// Per-step value.
-    type Yield;
-    /// Terminal value; by convention `Result<Output, Error>`.
-    type Return;
-
-    /// Advances the coroutine one step. Pass `None` for the initial
-    /// call or after a [`ManagesieveYield::WantsWrite`]; `Some(data)`
-    /// after a [`ManagesieveYield::WantsRead`]; `Some(&[])` to signal
-    /// EOF.
-    fn resume(
-        &mut self,
-        arg: Option<&[u8]>,
-    ) -> ManagesieveCoroutineState<Self::Yield, Self::Return>;
+impl<V> ManagesieveSessionIo for V where
+    V: ManagesieveAuthenticateIo + Yields<NetConnect> + Yields<NetTlsUpgrade>
+{
 }
 
-/// Standard I/O-only Yield; every command coroutine in this crate picks
-/// it.
-///
-/// The two coroutines declaring a vocabulary of their own are the
-/// session opener, which also asks for sockets, and nothing else.
-#[derive(Debug)]
-pub enum ManagesieveYield {
-    /// The caller should read more bytes and feed them back on resume.
-    WantsRead,
-    /// The caller should write these bytes; the next resume takes
-    /// `None`.
-    WantsWrite(Vec<u8>),
-}
-
-/// Coroutine `?`: forwards `Yielded` (via `Into`), short-circuits on
-/// `Err`, evaluates to the inner `Ok` value.
-#[macro_export]
-macro_rules! managesieve_try {
-    ($coroutine:expr, $arg:expr $(,)?) => {
-        match $crate::coroutine::ManagesieveCoroutine::resume($coroutine, $arg) {
-            $crate::coroutine::ManagesieveCoroutineState::Yielded(y) => {
-                return $crate::coroutine::ManagesieveCoroutineState::Yielded(y.into());
-            }
-            $crate::coroutine::ManagesieveCoroutineState::Complete(Err(err)) => {
-                return $crate::coroutine::ManagesieveCoroutineState::Complete(Err(err.into()));
-            }
-            $crate::coroutine::ManagesieveCoroutineState::Complete(Ok(value)) => value,
-        }
-    };
+vocab! {
+    Managesieve, ManagesieveYield, ManagesieveOutput {
+        Net(group net_group),
+        Random(RandomBytes),
+    }
 }

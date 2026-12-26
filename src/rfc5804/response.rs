@@ -1,3 +1,5 @@
+//! # Responses
+//!
 //! The response half of the protocol: data lines, the completion line
 //! ending them, and the response code a completion may carry.
 //!
@@ -18,14 +20,10 @@
 //! [RFC 5804 section 1.1]: https://www.rfc-editor.org/rfc/rfc5804#section-1.1
 //! [RFC 5804 section 1.3]: https://www.rfc-editor.org/rfc/rfc5804#section-1.3
 
-use core::fmt;
+use core::{error::Error, fmt};
 
 use alloc::{string::String, vec::Vec};
 
-use thiserror::Error;
-
-#[cfg(feature = "client")]
-use crate::utils::LineScan;
 use crate::utils::{Token, scan_line};
 
 /// The largest literal this crate reads before giving up.
@@ -38,38 +36,67 @@ use crate::utils::{Token, scan_line};
 pub const MAX_LITERAL: usize = 8 * 1024 * 1024;
 
 /// Failure causes while parsing a ManageSieve response.
-#[derive(Clone, Debug, Eq, PartialEq, Error)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ManagesieveResponseParseError {
     /// A logical line carried no token at all.
-    #[error("Parse ManageSieve response error: empty response line")]
     EmptyLine,
     /// A byte turned up where no token can start.
-    #[error("Parse ManageSieve response error: unexpected byte {0:#04x}")]
     UnexpectedByte(u8),
     /// A quoted string ran to the end of its line without closing.
-    #[error("Parse ManageSieve response error: unterminated quoted string")]
     UnterminatedQuoted,
     /// A backslash escaped something other than the two
     /// QUOTED-SPECIALS.
-    #[error("Parse ManageSieve response error: invalid escape byte {:#04x}", .0)]
     InvalidEscape(u8),
     /// A literal marker was not `{size}` or `{size+}`.
-    #[error("Parse ManageSieve response error: invalid literal marker")]
     InvalidLiteralMarker,
     /// A literal announced more octets than this crate reads.
-    #[error("Parse ManageSieve response error: literal of {0} bytes exceeds {MAX_LITERAL}")]
     LiteralTooLarge(usize),
     /// A completion line opened with something other than OK, NO or
     /// BYE.
-    #[error("Parse ManageSieve response error: unknown completion status `{0}`")]
     UnknownStatus(String),
     /// A response code opened but never closed.
-    #[error("Parse ManageSieve response error: unterminated response code")]
     UnterminatedResponseCode,
     /// A response code held no name.
-    #[error("Parse ManageSieve response error: empty response code")]
     EmptyResponseCode,
 }
+
+impl fmt::Display for ManagesieveResponseParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::EmptyLine => f.write_str("Parse ManageSieve response error: empty response line"),
+            Self::UnexpectedByte(byte) => write!(
+                f,
+                "Parse ManageSieve response error: unexpected byte {byte:#04x}"
+            ),
+            Self::UnterminatedQuoted => {
+                f.write_str("Parse ManageSieve response error: unterminated quoted string")
+            }
+            Self::InvalidEscape(byte) => write!(
+                f,
+                "Parse ManageSieve response error: invalid escape byte {byte:#04x}"
+            ),
+            Self::InvalidLiteralMarker => {
+                f.write_str("Parse ManageSieve response error: invalid literal marker")
+            }
+            Self::LiteralTooLarge(len) => write!(
+                f,
+                "Parse ManageSieve response error: literal of {len} bytes exceeds {MAX_LITERAL}"
+            ),
+            Self::UnknownStatus(text) => write!(
+                f,
+                "Parse ManageSieve response error: unknown completion status `{text}`"
+            ),
+            Self::UnterminatedResponseCode => {
+                f.write_str("Parse ManageSieve response error: unterminated response code")
+            }
+            Self::EmptyResponseCode => {
+                f.write_str("Parse ManageSieve response error: empty response code")
+            }
+        }
+    }
+}
+
+impl Error for ManagesieveResponseParseError {}
 
 /// The completion status ending a ManageSieve response.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -318,10 +345,11 @@ impl ManagesieveLine {
     }
 
     /// Reads the line its tokens spell.
-    fn from_tokens(tokens: Vec<Token>) -> Result<Self, ManagesieveResponseParseError> {
-        // NOTE: every data line the grammar defines opens on a string,
-        // and every completion line opens on one of three atoms, so the
-        // first token alone tells the two apart.
+    ///
+    /// Every data line the grammar defines opens on a string, and every
+    /// completion line opens on one of three atoms, so the first token
+    /// alone tells the two apart.
+    pub(crate) fn from_tokens(tokens: Vec<Token>) -> Result<Self, ManagesieveResponseParseError> {
         let line = match tokens.first() {
             Some(Token::String(_)) => Self::Data(parse_data(tokens)?),
             _ => Self::Completion(parse_completion(&tokens)?),
@@ -399,46 +427,6 @@ impl fmt::Display for ManagesieveResponse {
     }
 }
 
-/// The bytes a stream returned, read one logical line at a time.
-///
-/// Each byte is searched, lexed and copied once, however the reads
-/// split a line.
-#[cfg(feature = "client")]
-#[derive(Debug, Default)]
-pub(crate) struct LineBuffer {
-    bytes: Vec<u8>,
-    /// Where the line being read starts.
-    start: usize,
-    scan: LineScan,
-}
-
-#[cfg(feature = "client")]
-impl LineBuffer {
-    /// Appends what a read returned, dropping the lines already taken.
-    pub(crate) fn push(&mut self, data: &[u8]) {
-        self.bytes.drain(..self.start);
-        self.start = 0;
-        self.bytes.extend_from_slice(data);
-    }
-
-    /// Takes the next logical line, [`None`] while it is incomplete.
-    pub(crate) fn take_line(
-        &mut self,
-    ) -> Result<Option<ManagesieveLine>, ManagesieveResponseParseError> {
-        let Some((tokens, consumed)) = self.scan.scan(&self.bytes[self.start..])? else {
-            return Ok(None);
-        };
-
-        self.start += consumed;
-        ManagesieveLine::from_tokens(tokens).map(Some)
-    }
-
-    /// The bytes no line took yet.
-    pub(crate) fn pending(&self) -> &[u8] {
-        &self.bytes[self.start..]
-    }
-}
-
 /// Turns the tokens of a data line into their public shape.
 fn parse_data(tokens: Vec<Token>) -> Result<ManagesieveDataLine, ManagesieveResponseParseError> {
     let tokens = tokens
@@ -496,6 +484,9 @@ fn parse_completion(
 }
 
 /// Reads the tokens sitting between the parentheses of a response code.
+///
+/// The code name is a slash-separated hierarchy, and a client reading a
+/// detail it does not know reads it as the level above.
 fn parse_code(tokens: &[Token]) -> Result<ManagesieveResponseCode, ManagesieveResponseParseError> {
     let Some(Token::Atom(name)) = tokens.first() else {
         return Err(ManagesieveResponseParseError::EmptyResponseCode);
@@ -506,8 +497,6 @@ fn parse_code(tokens: &[Token]) -> Result<ManagesieveResponseCode, ManagesieveRe
         _ => Vec::new(),
     };
 
-    // NOTE: the code name is a slash-separated hierarchy, and a client
-    // reading a detail it does not know reads it as the level above.
     let (head, detail) = match name.iter().position(|byte| *byte == b'/') {
         Some(slash) => (&name[..slash], Some(&name[slash + 1..])),
         None => (&name[..], None),
